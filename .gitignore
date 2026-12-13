@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.pgdata/
+.env
+*.log
+node_modules/
+.DS_Store
+hazir-plan.html

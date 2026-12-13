@@ -1,0 +1,100 @@
+"""Messages in, replies out: duplicates, follow-ups and takeover."""
+
+from uuid import UUID, uuid4
+
+from sqlalchemy import text
+
+from kinshift import clock, events, gateway
+from kinshift.db import Database
+from kinshift.handlers import HANDLERS
+from kinshift.worker import Worker
+
+
+async def _caregiver(db: Database, tenant: UUID) -> UUID:
+    async with db.transaction(tenant) as conn:
+        return (
+            await conn.execute(
+                text(
+                    "INSERT INTO people (tenant_id, role, name) "
+                    "VALUES (:t, 'caregiver', 'Sunita') RETURNING id"
+                ),
+                {"t": tenant},
+            )
+        ).scalar_one()
+
+
+async def _say(db: Database, tenant: UUID, person: UUID, body: str, message_id: str | None = None):
+    async with db.transaction(tenant) as conn:
+        return await gateway.receive(
+            conn,
+            gateway.Inbound(
+                tenant_id=tenant, person_id=person, channel="sim",
+                external_conversation_id=str(person),
+                external_message_id=message_id or str(uuid4()), body=body,
+            ),
+        )
+
+
+async def _event_types(db: Database, tenant: UUID) -> list[str]:
+    async with db.transaction(tenant) as conn:
+        return [event.type for event in await events.list_after(conn, tenant)]
+
+
+async def _messages(db: Database, tenant: UUID) -> list[tuple[str, str, str]]:
+    async with db.transaction(tenant) as conn:
+        rows = await conn.execute(text("SELECT direction, status, body FROM messages ORDER BY id"))
+        return [tuple(row) for row in rows]
+
+
+async def test_a_repeated_delivery_is_saved_once(db: Database, tenant: UUID) -> None:
+    person = await _caregiver(db, tenant)
+
+    assert await _say(db, tenant, person, "Haan", message_id="wamid-1") is not None
+    assert await _say(db, tenant, person, "Haan", message_id="wamid-1") is None
+
+    assert await _event_types(db, tenant) == ["message.received"]
+
+
+async def test_follow_up_messages_are_read_together(db: Database, tenant: UUID) -> None:
+    person = await _caregiver(db, tenant)
+    worker = Worker(db, HANDLERS, only_tenant=tenant)
+
+    await _say(db, tenant, person, "Haan")
+    assert await worker.run_until_idle() == 0, "the chat is not read while more may be coming"
+    await _say(db, tenant, person, "par 9 baje ke baad")
+
+    await worker.run_until_idle(advance_clock=True)
+
+    assert await _event_types(db, tenant) == [
+        "message.received",
+        "message.received",
+        "conversation.read",
+        "message.queued",
+        "message.sent",
+    ]
+    async with db.transaction(tenant) as conn:
+        read = [e for e in await events.list_after(conn, tenant) if e.type == "conversation.read"]
+    assert read[0].data["count"] == 2, "both messages were read in one go"
+    assert [(d, s) for d, s, _ in await _messages(db, tenant)] == [
+        ("in", "processed"), ("in", "processed"), ("out", "sent"),
+    ]
+
+
+async def test_reply_is_cancelled_if_a_person_took_over_the_chat(
+    db: Database, tenant: UUID
+) -> None:
+    person = await _caregiver(db, tenant)
+    await _say(db, tenant, person, "Aaj nahi aa paungi")
+    worker = Worker(db, HANDLERS, only_tenant=tenant)
+
+    # Read the chat (which queues a reply), then the owner takes over before it is sent.
+    async with db.transaction() as conn:
+        await clock.advance(conn, tenant, 10)
+    assert await worker.run_once() is True
+    async with db.transaction(tenant) as conn:
+        await conn.execute(text("UPDATE conversations SET human_control = true"))
+
+    await worker.run_until_idle()
+
+    assert (await _messages(db, tenant))[-1][:2] == ("out", "cancelled")
+    assert (await _event_types(db, tenant))[-1] == "message.cancelled"

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kinshift · week 1</title>
+<style>
+  :root { --ink:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --band:#f5f5f7; --lime-a:#d9f542; --lime-b:#a3d10c; --brand:#4f6b00; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:#fff; }
+  header { display:flex; align-items:center; gap:10px; padding:14px 20px; border-bottom:1px solid var(--line); }
+  header svg { width:28px; height:28px; }
+  header b { font-size:1.1rem; }
+  header span { color:var(--muted); font-size:.9rem; margin-left:auto; }
+  main { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:20px; padding:20px; max-width:1100px; margin:0 auto; }
+  section { background:var(--band); border-radius:18px; padding:18px; min-width:0; }
+  h2 { font-size:1.05rem; margin:0 0 12px; }
+  select, input, button { font:inherit; border-radius:10px; border:1px solid var(--line); padding:9px 12px; }
+  select, input { width:100%; background:#fff; }
+  button { background:var(--ink); color:#fff; border-color:var(--ink); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  form { display:flex; gap:8px; margin-top:10px; }
+  #chat { display:flex; flex-direction:column; gap:6px; min-height:180px; margin-top:12px; }
+  .bubble { max-width:85%; padding:8px 13px; border-radius:18px; font-size:.95rem; }
+  .in { align-self:flex-end; background:linear-gradient(135deg, var(--lime-a), var(--lime-b)); border-bottom-right-radius:5px; }
+  .out { align-self:flex-start; background:#e9e9eb; border-bottom-left-radius:5px; }
+  ol { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; max-height:520px; overflow:auto; }
+  li { background:#fff; border-radius:12px; padding:9px 12px; font-size:.9rem; }
+  li code { font:600 .8rem ui-monospace, Menlo, monospace; color:var(--brand); }
+  li small { color:var(--muted); display:block; }
+  .hint { color:var(--muted); font-size:.9rem; }
+  #start { text-align:center; padding:60px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#D9F542"/><stop offset="1" stop-color="#A3D10C"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><circle cx="25" cy="32" r="11" fill="none" stroke="#1D1D1F" stroke-width="5.5"/><circle cx="39" cy="32" r="11" fill="none" stroke="#1D1D1F" stroke-width="5.5"/></svg>
+  <b>Kinshift</b>
+  <span id="status">Week 1 test page</span>
+</header>
+
+<div id="start" hidden>
+  <p>This page proves the plumbing: a message goes in, a background job reads it, and every step shows on the timeline.</p>
+  <button id="startButton" type="button">Start a sandbox</button>
+</div>
+
+<main id="app" hidden>
+  <section>
+    <h2>Chat as a caregiver</h2>
+    <label class="hint" for="person">Who are you?</label>
+    <select id="person"></select>
+    <div id="chat" aria-live="polite"></div>
+    <form id="form">
+      <input id="text" maxlength="1000" placeholder="Type a message, e.g. Aaj nahi aa paungi" autocomplete="off" required>
+      <button type="submit">Send</button>
+    </form>
+    <p class="hint">Replies are a placeholder until the agents arrive in week 2.</p>
+  </section>
+  <section>
+    <h2>Live timeline</h2>
+    <ol id="timeline" aria-live="polite"></ol>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const api = (path, options) => fetch(path, { credentials: "same-origin", ...options });
+
+async function boot() {
+  const me = await api("/api/me");
+  if (me.status === 401) { $("start").hidden = false; return; }
+  const info = await me.json();
+  $("status").textContent = `${info.agency} · clock runs ${info.clock_scale}× fast`;
+  $("app").hidden = false;
+
+  const people = await (await api("/api/people?role=caregiver")).json();
+  $("person").replaceChildren(...people.map((p) => new Option(`${p.name} (${p.language})`, p.id)));
+  $("person").addEventListener("change", loadChat);
+  await loadChat();
+
+  const stream = new EventSource("/api/timeline/stream");
+  stream.onmessage = (message) => {
+    const event = JSON.parse(message.data);
+    const item = document.createElement("li");
+    const type = document.createElement("code");
+    type.textContent = event.type;
+    item.append(type);
+    const detail = event.reason || event.data.body || "";
+    if (detail) { const small = document.createElement("small"); small.textContent = detail; item.append(small); }
+    $("timeline").prepend(item);
+    if (event.type.startsWith("message.")) loadChat();
+  };
+}
+
+async function loadChat() {
+  const messages = await (await api(`/api/chat/messages?person_id=${$("person").value}`)).json();
+  $("chat").replaceChildren(...messages.map((m) => {
+    const bubble = document.createElement("div");
+    bubble.className = `bubble ${m.direction}`;
+    bubble.textContent = m.body;
+    return bubble;
+  }));
+}
+
+$("startButton").addEventListener("click", async () => {
+  $("startButton").disabled = true;
+  await api("/api/sandbox", { method: "POST" });
+  $("start").hidden = true;
+  boot();
+});
+
+$("form").addEventListener("submit", async (submit) => {
+  submit.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  $("text").value = "";
+  await api("/api/chat/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ person_id: $("person").value, text, client_message_id: crypto.randomUUID() }),
+  });
+  loadChat();
+});
+
+boot();
+</script>
+</body>
+</html>

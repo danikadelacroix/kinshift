@@ -1,0 +1,26 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Read from KINSHIFT_* environment variables, or a local .env file."""
+
+    model_config = SettingsConfigDict(env_prefix="KINSHIFT_", env_file=".env", extra="ignore")
+
+    # The app role is subject to row-level security. The owner role runs migrations only.
+    database_url: str = "postgresql+asyncpg://kinshift_app@localhost:54329/kinshift"
+    migrations_url: str = "postgresql+asyncpg://kinshift_owner@localhost:54329/kinshift"
+
+    # Run the background worker inside the API process. Fine for development;
+    # in production the worker is its own always-on process.
+    inline_worker: bool = True
+
+    # A sandbox clock runs this many times faster than real time.
+    sandbox_clock_scale: float = 60.0
+    sandbox_ttl_seconds: int = 2 * 60 * 60
+    sandbox_max_inbound_messages: int = 300
+
+    # Real seconds to wait for follow-up messages before reading a chat.
+    debounce_seconds: float = 3.0
+
+    # A job whose worker died is handed to another worker after this long.
+    job_visibility_seconds: float = 60.0

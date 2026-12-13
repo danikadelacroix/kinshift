@@ -1,0 +1,82 @@
+"""The event log: one row for every decision, with the reason for it.
+
+Events are written in the same transaction as the change they describe, so the
+log can never disagree with the state. The live timeline, the "why did it do
+that?" trail and the tests all read from here.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from kinshift.db import from_json, to_json
+
+
+@dataclass(frozen=True)
+class Event:
+    id: int
+    type: str
+    subject_type: str | None
+    subject_id: str | None
+    reason: str | None
+    data: dict[str, Any]
+    occurred_at: datetime
+
+
+async def record(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    type: str,
+    *,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    reason: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> int:
+    return (
+        await conn.execute(
+            text(
+                """
+                INSERT INTO events (tenant_id, type, subject_type, subject_id, reason, data,
+                                    occurred_at)
+                VALUES (:t, :type, :subject_type, :subject_id, :reason, CAST(:data AS jsonb),
+                        tenant_now(:t))
+                RETURNING id
+                """
+            ),
+            {
+                "t": tenant_id,
+                "type": type,
+                "subject_type": subject_type,
+                "subject_id": subject_id,
+                "reason": reason,
+                "data": to_json(data or {}),
+            },
+        )
+    ).scalar_one()
+
+
+async def list_after(
+    conn: AsyncConnection, tenant_id: UUID, after_id: int = 0, limit: int = 200
+) -> list[Event]:
+    rows = await conn.execute(
+        text(
+            """
+            SELECT id, type, subject_type, subject_id, reason, data, occurred_at
+            FROM events
+            WHERE tenant_id = :t AND id > :after
+            ORDER BY id
+            LIMIT :limit
+            """
+        ),
+        {"t": tenant_id, "after": after_id, "limit": limit},
+    )
+    return [
+        Event(r.id, r.type, r.subject_type, r.subject_id, r.reason, from_json(r.data),
+              r.occurred_at)
+        for r in rows
+    ]
