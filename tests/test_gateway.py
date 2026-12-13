@@ -4,10 +4,16 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
-from kinshift import clock, events, gateway
+from kinshift import clock, events, gateway, handlers
 from kinshift.db import Database
-from kinshift.handlers import HANDLERS
+from kinshift.llm import ScriptedReader
 from kinshift.worker import Worker
+
+
+def _worker(db: Database, tenant: UUID) -> Worker:
+    # These people have nothing open, so the reader is never asked.
+    plain, staged = handlers.build(ScriptedReader([]))
+    return Worker(db, plain, staged=staged, only_tenant=tenant)
 
 
 async def _caregiver(db: Database, tenant: UUID) -> UUID:
@@ -57,7 +63,7 @@ async def test_a_repeated_delivery_is_saved_once(db: Database, tenant: UUID) -> 
 
 async def test_follow_up_messages_are_read_together(db: Database, tenant: UUID) -> None:
     person = await _caregiver(db, tenant)
-    worker = Worker(db, HANDLERS, only_tenant=tenant)
+    worker = _worker(db, tenant)
 
     await _say(db, tenant, person, "Haan")
     assert await worker.run_until_idle() == 0, "the chat is not read while more may be coming"
@@ -70,6 +76,7 @@ async def test_follow_up_messages_are_read_together(db: Database, tenant: UUID) 
         "message.received",
         "conversation.read",
         "message.queued",
+        "owner.notified",
         "message.sent",
     ]
     async with db.transaction(tenant) as conn:
@@ -85,7 +92,7 @@ async def test_reply_is_cancelled_if_a_person_took_over_the_chat(
 ) -> None:
     person = await _caregiver(db, tenant)
     await _say(db, tenant, person, "Aaj nahi aa paungi")
-    worker = Worker(db, HANDLERS, only_tenant=tenant)
+    worker = _worker(db, tenant)
 
     # Read the chat (which queues a reply), then the owner takes over before it is sent.
     async with db.transaction() as conn:

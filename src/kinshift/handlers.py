@@ -1,54 +1,103 @@
-"""Job handlers. Each runs in one transaction, scoped to the job's tenant."""
+"""Job handlers: what each kind of background job does.
+
+Two kinds:
+
+- Plain handlers run inside one transaction.
+- Staged handlers do slow work first with no transaction open (calling the
+  model), then return the step that saves the result. Reading a chat is staged.
+"""
 
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import channels, events, gateway
+from kinshift import channels, events, router, shift_monitor, sim, tenants
+from kinshift.db import Database
+from kinshift.interpreter import interpret
 from kinshift.jobs import Job
-from kinshift.worker import Handler
-
-# Week 1 has no agents yet, so a chat that has been read gets this placeholder.
-# Week 2 replaces it with the interpreter and the shift monitor.
-ACKNOWLEDGEMENT = "Message mil gaya. (Kinshift's agents arrive in week 2.)"
+from kinshift.llm import Reader
+from kinshift.worker import Apply, Handler, StagedHandler
 
 
-async def read_conversation(conn: AsyncConnection, job: Job) -> None:
-    """Read everything new in one chat, together, in the order it arrived."""
-    conversation_id = UUID(job.payload["conversation_id"])
-    rows = (
+def build(reader: Reader) -> tuple[dict[str, Handler], dict[str, StagedHandler]]:
+    """The handler tables for a worker, wired to the given reader."""
+
+    async def read_conversation(db: Database, job: Job) -> Apply | None:
+        """Read everything new in one chat, together, and act on it.
+
+        1. Short read: the new messages, and what this person has open.
+        2. No transaction: ask the reader what the messages mean.
+        3. Returned step: lock, look again, and save the outcome.
+        """
+        conversation_id = UUID(job.payload["conversation_id"])
+        async with db.transaction(job.tenant_id) as conn:
+            messages = (
+                await conn.execute(
+                    text(
+                        "SELECT id, body FROM messages WHERE conversation_id = :c "
+                        "AND direction = 'in' AND status = 'received' ORDER BY id"
+                    ),
+                    {"c": conversation_id},
+                )
+            ).all()
+            if not messages:
+                return None
+            person_id = (
+                await conn.execute(
+                    text("SELECT person_id FROM conversations WHERE id = :c"),
+                    {"c": conversation_id},
+                )
+            ).scalar_one()
+            items = await router.open_items(conn, job.tenant_id, person_id)
+            closed_offer = not items and await router.recently_closed_offer(conn, person_id)
+            may_ask = bool(items) and await _take_model_call(conn, job.tenant_id)
+
+        bodies = [message.body for message in messages]
+        interpretation = await interpret(reader, bodies, items) if may_ask else None
+
+        async def apply(conn: AsyncConnection) -> None:
+            await shift_monitor.handle_reply(
+                conn, job.tenant_id, conversation_id, person_id,
+                [message.id for message in messages], bodies, items, interpretation,
+                closed_offer=closed_offer, over_limit=bool(items) and not may_ask,
+            )
+
+        return apply
+
+    plain: dict[str, Handler] = {
+        "send_message": send_message,
+        "expire_sandbox": expire_sandbox,
+        "next_wave": next_wave,
+        "search_deadline": search_deadline,
+        "sim_reply": sim.sim_reply,
+    }
+    return plain, {"read_conversation": read_conversation}
+
+
+async def _take_model_call(conn: AsyncConnection, tenant_id: UUID) -> bool:
+    """Count one model call against the tenant's limit. False if the limit is spent."""
+    cap = (await tenants.settings(conn, tenant_id)).get("model_call_cap")
+    taken = (
         await conn.execute(
             text(
-                """
-                UPDATE messages SET status = 'processed'
-                WHERE conversation_id = :conversation AND direction = 'in'
-                  AND status = 'received'
-                RETURNING id
-                """
+                "UPDATE tenants SET model_calls = model_calls + 1 WHERE id = :t "
+                "AND (CAST(:cap AS integer) IS NULL OR model_calls < CAST(:cap AS integer)) "
+                "RETURNING model_calls"
             ),
-            {"conversation": conversation_id},
+            {"t": tenant_id, "cap": cap},
         )
-    ).all()
-    if not rows:
-        return
-    message_ids = sorted(row.id for row in rows)
+    ).first()
+    return taken is not None
 
-    await events.record(
-        conn,
-        job.tenant_id,
-        "conversation.read",
-        subject_type="conversation",
-        subject_id=str(conversation_id),
-        reason="Waited for follow-up messages, then read them together",
-        data={"message_ids": message_ids, "count": len(message_ids)},
-    )
-    await gateway.queue_reply(
-        conn,
-        job.tenant_id,
-        conversation_id,
-        ACKNOWLEDGEMENT,
-        reason="Placeholder reply until the agents exist",
+
+async def next_wave(conn: AsyncConnection, job: Job) -> None:
+    await shift_monitor.send_wave(conn, job.tenant_id, UUID(job.payload["shift_id"]))
+
+
+async def search_deadline(conn: AsyncConnection, job: Job) -> None:
+    await shift_monitor.escalate(
+        conn, job.tenant_id, UUID(job.payload["shift_id"]), "Nobody accepted before the deadline"
     )
 
 
@@ -118,10 +167,3 @@ async def expire_sandbox(conn: AsyncConnection, job: Job) -> None:
     await conn.execute(
         text("DELETE FROM tenants WHERE id = :t AND kind = 'sandbox'"), {"t": job.tenant_id}
     )
-
-
-HANDLERS: dict[str, Handler] = {
-    "read_conversation": read_conversation,
-    "send_message": send_message,
-    "expire_sandbox": expire_sandbox,
-}

@@ -25,7 +25,12 @@ async def create(db: Database, settings: Settings) -> tuple[UUID, str]:
             kind="sandbox",
             clock_mode="scaled",
             clock_scale=scale,
-            settings={"debounce_seconds": settings.debounce_seconds * scale},
+            settings={
+                "debounce_seconds": settings.debounce_seconds * scale,
+                "model_call_cap": settings.sandbox_model_call_cap,
+                # There are no real caregivers in a sandbox, so replies are simulated.
+                "simulate_replies": True,
+            },
             access_token=token,
             expires_at=datetime.now(UTC) + timedelta(seconds=settings.sandbox_ttl_seconds),
         )

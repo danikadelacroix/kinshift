@@ -24,3 +24,13 @@ class Settings(BaseSettings):
 
     # A job whose worker died is handed to another worker after this long.
     job_visibility_seconds: float = 60.0
+
+    # The reader's model. Works with OpenAI, or any provider that copies its API
+    # (for Groq, set llm_base_url to https://api.groq.com/openai/v1).
+    # With no key, the sandbox falls back to keyword matching.
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_base_url: str = ""
+
+    # The most model calls one sandbox may make.
+    sandbox_model_call_cap: int = 60

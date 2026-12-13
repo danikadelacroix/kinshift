@@ -9,12 +9,21 @@ only the system tables (tenants, jobs).
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
+
+# How many transactions the current task has open. A model call must never
+# happen while this is above zero: it would hold locks for seconds.
+_open_transactions: ContextVar[int] = ContextVar("open_transactions", default=0)
+
+
+def in_transaction() -> bool:
+    return _open_transactions.get() > 0
 
 
 class Database:
@@ -26,9 +35,13 @@ class Database:
     @asynccontextmanager
     async def transaction(self, tenant_id: UUID | None = None) -> AsyncIterator[AsyncConnection]:
         async with self.engine.begin() as conn:
-            if tenant_id is not None:
-                await set_tenant(conn, tenant_id)
-            yield conn
+            token = _open_transactions.set(_open_transactions.get() + 1)
+            try:
+                if tenant_id is not None:
+                    await set_tenant(conn, tenant_id)
+                yield conn
+            finally:
+                _open_transactions.reset(token)
 
     async def dispose(self) -> None:
         await self.engine.dispose()

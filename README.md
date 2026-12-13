@@ -4,9 +4,10 @@ An AI operations desk for home-care agencies: four agents that cover cancelled
 shifts, answer families, screen caregivers and check in on care, over chat in
 Hindi, Hinglish and English.
 
-**Status: week 1 of 12.** The foundations exist and are tested. There are no
-agents yet: a message that comes in is read by a background job and gets a
-placeholder reply, and every step shows on a live timeline.
+**Status: week 2 of 12.** The first agent behaviour works: when a caregiver
+cancels, the shift monitor ranks replacements, asks them in waves, confirms
+exactly one, and tells the family. No real model reads messages yet; without an
+API key the sandbox uses keyword matching.
 
 ## Run it
 
@@ -25,7 +26,8 @@ uv sync
 uv run uvicorn kinshift.api.main:app --reload --port 8765
 ```
 
-Open http://localhost:8765, press **Start a sandbox**, and send a message.
+Open http://localhost:8765, press **Start a sandbox**, then **An attendant just
+cancelled**, and watch the shift get refilled.
 
 `dev-db.sh` keeps a private Postgres in `./.pgdata` on port 54329, so it never
 touches any other database on the machine. Stop it with `./scripts/dev-db.sh stop`.
@@ -69,8 +71,27 @@ Five rules shape the code.
 | `src/kinshift/api/` | The HTTP API and the week-1 test page |
 | `migrations/` | The schema, including the row-level security policies |
 
+## Using a model
+
+Without a key, messages are read by keyword matching. To use a model, put these
+in a local `.env` file (it is git-ignored):
+
+```
+KINSHIFT_LLM_API_KEY=...
+KINSHIFT_LLM_MODEL=...
+KINSHIFT_LLM_BASE_URL=...   # only for providers other than OpenAI, e.g. Groq
+```
+
+`uv run python scripts/compare_readers.py` then scores the model against the
+keyword reader on the sample replies.
+
+## How features get built
+
+Spec first (`docs/specs/`), then failing tests, then code. Each week ends with a
+debrief in `docs/learn/` that explains every decision.
+
 ## Not built yet
 
-The agents (weeks 2 to 10), the model calls, voice notes, Telegram, the Google
-Sheet import, the owner's console and the real front end. The week-1 page is a
-plain test page, not the product's interface.
+Reminders and check-in, the other three agents, voice notes, Telegram, the Google
+Sheet import, the owner's console, the real front end and deployment. The test
+page is a plain page, not the product's interface.

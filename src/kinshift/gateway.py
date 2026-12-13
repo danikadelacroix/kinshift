@@ -130,6 +130,36 @@ async def queue_reply(
     return message_id
 
 
+async def notify(
+    conn: AsyncConnection, tenant_id: UUID, person_id: UUID, body: str, *, reason: str
+) -> int:
+    """Send a message to a person, on the chat they last used with us.
+
+    Someone we have never spoken to gets a chat on the simulator channel; real
+    channels will pick this up when they are added.
+    """
+    conversation_id = (
+        await conn.execute(
+            text(
+                "SELECT id FROM conversations WHERE person_id = :p "
+                "ORDER BY created_at DESC, id LIMIT 1"
+            ),
+            {"p": person_id},
+        )
+    ).scalar_one_or_none()
+    if conversation_id is None:
+        conversation_id = (
+            await conn.execute(
+                text(
+                    "INSERT INTO conversations (tenant_id, person_id, channel, external_id) "
+                    "VALUES (:t, :p, 'sim', :external) RETURNING id"
+                ),
+                {"t": tenant_id, "p": person_id, "external": str(person_id)},
+            )
+        ).scalar_one()
+    return await queue_reply(conn, tenant_id, conversation_id, body, reason=reason)
+
+
 async def _conversation(conn: AsyncConnection, message: Inbound) -> UUID:
     return (
         await conn.execute(

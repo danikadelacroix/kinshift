@@ -13,10 +13,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from kinshift import events, gateway, sandbox, tenants
+from kinshift import events, gateway, handlers, sandbox, tenants
 from kinshift.config import Settings
 from kinshift.db import Database, from_json
-from kinshift.handlers import HANDLERS
+from kinshift.llm import Reader, reader_from_settings
 from kinshift.worker import Worker
 
 COOKIE = "kinshift_sandbox"
@@ -30,16 +30,21 @@ class NewMessage(BaseModel):
     client_message_id: str = Field(min_length=8, max_length=64)
 
 
-def create_app(db: Database | None = None, settings: Settings | None = None) -> FastAPI:
+def create_app(
+    db: Database | None = None, settings: Settings | None = None, reader: Reader | None = None
+) -> FastAPI:
     settings = settings or Settings()
     db = db or Database(settings.database_url)
+    reader = reader or reader_from_settings(settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
         task = None
         if settings.inline_worker:
-            worker = Worker(db, HANDLERS, visibility_seconds=settings.job_visibility_seconds)
+            plain, staged = handlers.build(reader)
+            worker = Worker(db, plain, staged=staged,
+                            visibility_seconds=settings.job_visibility_seconds)
             task = asyncio.create_task(worker.run_forever(stop))
         yield
         stop.set()
@@ -97,7 +102,8 @@ def create_app(db: Database | None = None, settings: Settings | None = None) -> 
                 )
             ).one()
         return {"tenant_id": str(tenant_id), "agency": row.name, "clock_scale": row.clock_scale,
-                "now": row.now.isoformat()}
+                "now": row.now.isoformat(),
+                "reader": "model" if settings.llm_api_key and settings.llm_model else "keywords"}
 
     @app.get("/api/people")
     async def people(tenant_id: Tenant, role: str = "caregiver") -> list[dict]:
@@ -165,6 +171,68 @@ def create_app(db: Database | None = None, settings: Settings | None = None) -> 
                  "at": r.occurred_at.isoformat()}
                 for r in rows
             ]
+
+    @app.get("/api/shifts")
+    async def shifts(tenant_id: Tenant) -> list[dict]:
+        """Shifts starting in the next 24 hours, soonest first."""
+        async with db.transaction(tenant_id) as conn:
+            rows = await conn.execute(
+                text(
+                    """
+                    SELECT s.id, s.status, s.starts_at, s.escalation_reason,
+                           c.name AS client, p.name AS caregiver,
+                           (SELECT count(*) FROM offers o
+                            WHERE o.shift_id = s.id AND o.status = 'sent') AS open_offers
+                    FROM shifts s
+                    JOIN clients c ON c.id = s.client_id
+                    LEFT JOIN people p ON p.id = s.caregiver_id
+                    WHERE s.starts_at > tenant_now(:t)
+                      AND s.starts_at <= tenant_now(:t) + interval '24 hours'
+                    ORDER BY s.starts_at, c.name
+                    """
+                ),
+                {"t": tenant_id},
+            )
+            return [
+                {"id": str(r.id), "status": r.status, "starts_at": r.starts_at.isoformat(),
+                 "client": r.client, "caregiver": r.caregiver, "open_offers": r.open_offers,
+                 "escalation_reason": r.escalation_reason}
+                for r in rows
+            ]
+
+    @app.post("/api/demo/cancel", status_code=202)
+    async def demo_cancel(tenant_id: Tenant) -> dict:
+        """The sandbox's "attendant just cancelled" button.
+
+        It does not touch the shift. It sends a message as the booked caregiver,
+        through the same gateway as any other message, and the system does the rest.
+        """
+        async with db.transaction(tenant_id) as conn:
+            shift = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT id, caregiver_id FROM shifts
+                        WHERE status = 'scheduled' AND caregiver_id IS NOT NULL
+                          AND starts_at > tenant_now(:t) + interval '1 hour'
+                        ORDER BY starts_at, id LIMIT 1
+                        """
+                    ),
+                    {"t": tenant_id},
+                )
+            ).first()
+            if shift is None:
+                raise HTTPException(409, "No scheduled shift is left to cancel.")
+            await gateway.receive(
+                conn,
+                gateway.Inbound(
+                    tenant_id=tenant_id, person_id=shift.caregiver_id, channel="sim",
+                    external_conversation_id=str(shift.caregiver_id),
+                    external_message_id=f"demo-cancel-{shift.id}",
+                    body="Aaj nahi aa paungi",
+                ),
+            )
+        return {"shift_id": str(shift.id)}
 
     @app.get("/api/timeline")
     async def timeline(tenant_id: Tenant, after: int = Query(0, ge=0)) -> list[dict]:

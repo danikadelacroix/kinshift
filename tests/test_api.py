@@ -11,10 +11,11 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
+from kinshift import handlers
 from kinshift.api.app import create_app
 from kinshift.config import Settings
 from kinshift.db import Database
-from kinshift.handlers import HANDLERS
+from kinshift.llm import RuleBasedReader
 from kinshift.worker import Worker
 
 # The worker is driven by hand in tests, and the pause for follow-ups is short.
@@ -30,10 +31,18 @@ async def visitor(db: Database) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
-async def _start(client: httpx.AsyncClient) -> tuple[UUID, str]:
+async def _start(client: httpx.AsyncClient, role: str = "family") -> tuple[UUID, str]:
+    """Start a sandbox and pick someone to chat as. A family member has nothing
+    open, so their message takes the simplest path through the system."""
     tenant_id = UUID((await client.post("/api/sandbox")).json()["tenant_id"])
-    caregivers = (await client.get("/api/people", params={"role": "caregiver"})).json()
-    return tenant_id, caregivers[0]["id"]
+    people = (await client.get("/api/people", params={"role": role})).json()
+    return tenant_id, people[0]["id"]
+
+
+async def _run(db: Database, tenant_id: UUID) -> None:
+    await asyncio.sleep(0.2)  # the pause for follow-up messages passes
+    plain, staged = handlers.build(RuleBasedReader())
+    await Worker(db, plain, staged=staged, only_tenant=tenant_id).run_until_idle()
 
 
 async def _send(
@@ -61,8 +70,7 @@ async def test_a_message_goes_in_and_every_step_shows_on_the_timeline(
     retry = await _send(visitor, person_id, "Aaj raat nahi aa paungi", message_id="browser-1")
     assert retry.json()["duplicate"] is True, "a retried request is not saved twice"
 
-    await asyncio.sleep(0.2)  # the pause for follow-up messages passes
-    await Worker(db, HANDLERS, only_tenant=tenant_id).run_until_idle()
+    await _run(db, tenant_id)
 
     timeline = (await visitor.get("/api/timeline")).json()
     assert [event["type"] for event in timeline] == [
@@ -70,6 +78,7 @@ async def test_a_message_goes_in_and_every_step_shows_on_the_timeline(
         "message.received",
         "conversation.read",
         "message.queued",
+        "owner.notified",
         "message.sent",
     ]
     assert all(event["reason"] for event in timeline if event["type"] == "conversation.read")
@@ -102,3 +111,32 @@ async def test_empty_or_huge_messages_are_rejected(visitor: httpx.AsyncClient) -
 
     assert (await _send(visitor, person_id, "")).status_code == 422
     assert (await _send(visitor, person_id, "x" * 1001)).status_code == 422
+
+
+async def test_the_demo_button_cancels_a_shift_and_the_search_starts(
+    db: Database, visitor: httpx.AsyncClient
+) -> None:
+    tenant_id, _ = await _start(visitor)
+    before = (await visitor.get("/api/shifts")).json()
+    assert before and all(shift["status"] == "scheduled" for shift in before)
+
+    cancelled = (await visitor.post("/api/demo/cancel")).json()
+    await _run(db, tenant_id)
+
+    shift = next(s for s in (await visitor.get("/api/shifts")).json()
+                 if s["id"] == cancelled["shift_id"])
+    assert shift["status"] == "searching" and shift["caregiver"] is None
+    assert 1 <= shift["open_offers"] <= 3
+    types = [event["type"] for event in (await visitor.get("/api/timeline")).json()]
+    assert "shift.cancelled" in types and "offer.sent" in types
+
+
+async def test_a_sandbox_limits_model_calls_and_simulates_replies(
+    db: Database, visitor: httpx.AsyncClient
+) -> None:
+    from kinshift import tenants
+
+    tenant_id, _ = await _start(visitor)
+    async with db.transaction() as conn:
+        settings = await tenants.settings(conn, tenant_id)
+    assert settings["model_call_cap"] == 60 and settings["simulate_replies"] is True

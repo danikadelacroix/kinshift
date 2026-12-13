@@ -1,0 +1,166 @@
+"""A tiny agency for the refill tests, plus helpers to talk to it.
+
+One client, one booked caregiver (Meena), a family contact, and a line of spare
+caregivers whose reliability falls in order, so the ranking is known in advance:
+spare[0] is always asked first.
+"""
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import text
+
+from kinshift import clock, gateway, handlers
+from kinshift.db import Database, to_json
+from kinshift.llm import ScriptedReader
+from kinshift.worker import Worker
+
+CANCEL = "Aaj raat nahi aa paungi"
+YES = "Haan"
+NO = "Nahi"
+BUT = "par 9 baje ke baad"
+HUH = "kya?"
+GARBAGE = "~garbage~"
+
+
+def _answer(messages: list[str], items: list[str]) -> str:
+    """Stands in for the model: fixed phrases map to fixed forms."""
+    said = " ".join(messages)
+    offer = next((n for n, label in enumerate(items, 1) if label.startswith("offer")), None)
+    own = next((n for n, label in enumerate(items, 1) if label.startswith("your shift")), None)
+    if GARBAGE in said:
+        return "this is not a form"
+    if said == CANCEL:
+        return json.dumps({"intent": "cancel", "item": own})
+    if said == YES:
+        return json.dumps({"intent": "accept", "item": offer})
+    if said == NO:
+        return json.dumps({"intent": "decline", "item": offer})
+    if said == f"{YES} {BUT}":
+        return json.dumps({"intent": "conditional", "item": offer})
+    return json.dumps({"intent": "unclear", "item": None})
+
+
+@dataclass
+class Agency:
+    db: Database
+    tenant: UUID
+    meena: UUID
+    family: UUID
+    client: UUID
+    shift: UUID
+    spare: list[UUID]
+    reader: ScriptedReader = field(default_factory=lambda: ScriptedReader(_answer))
+
+    def worker(self) -> Worker:
+        plain, staged = handlers.build(self.reader)
+        return Worker(self.db, plain, staged=staged, only_tenant=self.tenant)
+
+    async def say(self, person: UUID, body: str) -> None:
+        async with self.db.transaction(self.tenant) as conn:
+            await gateway.receive(
+                conn,
+                gateway.Inbound(
+                    tenant_id=self.tenant, person_id=person, channel="sim",
+                    external_conversation_id=str(person), external_message_id=str(uuid4()),
+                    body=body,
+                ),
+            )
+
+    async def advance(self, seconds: float) -> None:
+        async with self.db.transaction() as conn:
+            await clock.advance(conn, self.tenant, seconds)
+
+    async def deliver(self) -> None:
+        """Let the pause for follow-ups pass, then run everything that is ready."""
+        await self.advance(5)
+        await self.worker().run_until_idle()
+
+    async def says(self, person: UUID, *bodies: str) -> None:
+        for body in bodies:
+            await self.say(person, body)
+        await self.deliver()
+
+    async def one(self, sql: str, **params):
+        async with self.db.transaction(self.tenant) as conn:
+            return (await conn.execute(text(sql), params)).one()
+
+    async def all(self, sql: str, **params) -> list:
+        async with self.db.transaction(self.tenant) as conn:
+            return (await conn.execute(text(sql), params)).all()
+
+    async def shift_row(self, shift: UUID | None = None):
+        return await self.one(
+            "SELECT status, caregiver_id, cancelled_by, search_wave, escalation_reason "
+            "FROM shifts WHERE id = :s", s=shift or self.shift)
+
+    async def offers(self, shift: UUID | None = None) -> dict[UUID, tuple[int, str]]:
+        rows = await self.all(
+            "SELECT caregiver_id, wave, status FROM offers WHERE shift_id = :s",
+            s=shift or self.shift)
+        return {r.caregiver_id: (r.wave, r.status) for r in rows}
+
+    async def sent_to(self, person: UUID) -> list[str]:
+        rows = await self.all(
+            "SELECT m.body FROM messages m JOIN conversations c ON c.id = m.conversation_id "
+            "WHERE c.person_id = :p AND m.direction = 'out' ORDER BY m.id", p=person)
+        return [r.body for r in rows]
+
+    async def events(self, type: str | None = None) -> list:
+        rows = await self.all("SELECT type, reason, data FROM events ORDER BY id")
+        return [r for r in rows if type is None or r.type == type]
+
+    async def add_shift(self, starts_at: datetime, caregiver: UUID | None) -> UUID:
+        async with self.db.transaction(self.tenant) as conn:
+            return (
+                await conn.execute(
+                    text(
+                        "INSERT INTO shifts (tenant_id, client_id, caregiver_id, starts_at, "
+                        "ends_at) VALUES (:t, :c, :g, :s, :e) RETURNING id"
+                    ),
+                    {"t": self.tenant, "c": self.client, "g": caregiver, "s": starts_at,
+                     "e": starts_at + timedelta(hours=12)},
+                )
+            ).scalar_one()
+
+
+async def build_agency(db: Database, tenant: UUID, start: datetime, *, spares: int = 10,
+                       spare_attrs: dict | None = None) -> Agency:
+    """`start` is the tenant's current time. The shift begins three hours later."""
+    def attrs(reliability: float) -> str:
+        return to_json({"gender": "female", "shift_types": ["day", "night"],
+                        "reliability": reliability, "urgent_offers": True,
+                        **(spare_attrs or {})})
+
+    meena, family, client = uuid4(), uuid4(), uuid4()
+    spare = [uuid4() for _ in range(spares)]
+    people = [
+        {"id": meena, "role": "caregiver", "name": "Meena", "attrs": attrs(0.9)},
+        {"id": family, "role": "family", "name": "Amit", "attrs": "{}"},
+    ] + [
+        {"id": person, "role": "caregiver", "name": f"Spare {n}",
+         "attrs": attrs(round(0.95 - n * 0.02, 2))}
+        for n, person in enumerate(spare)
+    ]
+    async with db.transaction(tenant) as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO people (id, tenant_id, role, name, language, pincode, attrs) "
+                f"VALUES (:id, '{tenant}', :role, :name, 'hinglish', '122016', "
+                "CAST(:attrs AS jsonb))"
+            ),
+            people,
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO clients (id, tenant_id, name, pincode, family_id, prefs) "
+                "VALUES (:id, :t, 'Mr Sharma', '122016', :family, CAST(:prefs AS jsonb))"
+            ),
+            {"id": client, "t": tenant, "family": family,
+             "prefs": to_json({"caregiver_gender": "any", "area": "Sector 21"})},
+        )
+    agency = Agency(db, tenant, meena, family, client, uuid4(), spare)
+    agency.shift = await agency.add_shift(start + timedelta(hours=3), meena)
+    return agency

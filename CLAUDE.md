@@ -12,6 +12,7 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 - `uv run pytest` runs the tests against their own throwaway Postgres.
 - `uv run ruff check .` lints.
 - `uv run uvicorn kinshift.api.main:app --reload --port 8765` serves the app.
+- `uv run python scripts/compare_readers.py` scores the readers on the sample replies.
 
 ## Rules the design depends on
 
@@ -34,6 +35,18 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 - **Demo and test data is invented.** No real names with phone numbers, no data
   from any employer, and no real customer conversations.
 
+## How work is done here (asked for by the owner, 13 Dec 2026)
+
+- **Spec first.** Write the spec in `docs/specs/NNN-name.md` (format in
+  `docs/specs/README.md`) and get it approved before writing code.
+- **Test first.** Turn each acceptance check into a failing test, show it
+  failing, then write the code. Do not add behaviour without a failing test.
+- **Teach while building.** The owner wants to learn from this project, not
+  read about it afterwards. Explain each decision and its alternatives as it is
+  made, and end every week with a debrief in `docs/learn/` like
+  `week-1-debrief.md`: what was built, every decision and why, what went wrong,
+  honest weaknesses, interview questions, and exercises.
+
 ## Conventions
 
 - SQL is written by hand with `sqlalchemy.text`. asyncpg runs one statement per
@@ -45,8 +58,13 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 
 ## Where things stand
 
-Week 1 (foundations) is done: schema, per-tenant clock, job queue, event log,
-outbox, gateway, demo agency, sandbox, API and a plain test page. Week 2 is the
-shift monitor: the interpreter, reminders and check-in, ranking, asking in
-waves, and confirming exactly one caregiver (an `offers` table with a partial
-unique index on accepted offers).
+- **Week 1, done:** schema, per-tenant clock, job queue, event log, outbox,
+  gateway, demo agency, sandbox, API and a plain test page.
+- **Week 2, done (spec 001):** the shift monitor refills a cancelled shift:
+  router, reader and interpreter, ranking, offers in waves, confirm exactly one,
+  escalation, simulated replies, and a demo button on the test page.
+- **Open:** no live model call has been made; with no `KINSHIFT_LLM_API_KEY` the
+  sandbox reads messages with `RuleBasedReader` (keywords). The owner must supply
+  a personal key, never an employer's.
+- **Week 3, next:** reminders, arrival check-in and no-show detection, the fuller
+  simulator, the Next.js front end, first deployment. Write spec 002 first.

@@ -22,6 +22,11 @@ log = logging.getLogger("kinshift.worker")
 
 Handler = Callable[[AsyncConnection, Job], Awaitable[None]]
 
+# A staged handler does its slow work first, with no transaction open (this is
+# where a model is called), and returns the step that saves the result.
+Apply = Callable[[AsyncConnection], Awaitable[None]]
+StagedHandler = Callable[[Database, Job], Awaitable[Apply | None]]
+
 
 class Worker:
     def __init__(
@@ -29,11 +34,13 @@ class Worker:
         db: Database,
         handlers: dict[str, Handler],
         *,
+        staged: dict[str, StagedHandler] | None = None,
         visibility_seconds: float = 60.0,
         only_tenant: UUID | None = None,
     ) -> None:
         self.db = db
         self.handlers = handlers
+        self.staged = staged or {}
         self.visibility_seconds = visibility_seconds
         self.only_tenant = only_tenant
 
@@ -56,12 +63,19 @@ class Worker:
             return True
 
         try:
-            handler = self.handlers.get(job.kind)
-            if handler is None:
-                raise LookupError(f"no handler for job kind {job.kind!r}")
-            async with self.db.transaction(job.tenant_id) as conn:
-                await handler(conn, job)
-                await jobs.mark_done(conn, job.id)
+            if job.kind in self.staged:
+                apply = await self.staged[job.kind](self.db, job)
+                async with self.db.transaction(job.tenant_id) as conn:
+                    if apply is not None:
+                        await apply(conn)
+                    await jobs.mark_done(conn, job.id)
+            else:
+                handler = self.handlers.get(job.kind)
+                if handler is None:
+                    raise LookupError(f"no handler for job kind {job.kind!r}")
+                async with self.db.transaction(job.tenant_id) as conn:
+                    await handler(conn, job)
+                    await jobs.mark_done(conn, job.id)
         except Exception as exc:  # the handler's transaction has been rolled back
             backoff = min(2.0**job.attempts, 60.0)
             async with self.db.transaction() as conn:

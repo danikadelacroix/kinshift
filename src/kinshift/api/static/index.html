@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kinshift · week 1</title>
+<title>Kinshift · test page</title>
 <style>
   :root { --ink:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --band:#f5f5f7; --lime-a:#d9f542; --lime-b:#a3d10c; --brand:#4f6b00; }
   * { box-sizing: border-box; }
@@ -30,6 +30,15 @@
   li small { color:var(--muted); display:block; }
   .hint { color:var(--muted); font-size:.9rem; }
   #start { text-align:center; padding:60px 20px; }
+  .wide { grid-column:1 / -1; }
+  .board { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:8px; margin-top:12px; }
+  .shift { background:#fff; border-radius:12px; padding:9px 12px; font-size:.88rem; }
+  .shift b { display:block; }
+  .pill { display:inline-block; font:600 .72rem ui-monospace, Menlo, monospace; padding:2px 7px; border-radius:999px; background:#e9e9eb; margin-top:4px; }
+  .pill.searching { background:#fff3d6; color:#8a5a00; }
+  .pill.confirmed { background:#e4f5e9; color:#1e6b34; }
+  .pill.escalated { background:#ffe6e8; color:#a8000f; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 </style>
 </head>
 <body>
@@ -45,6 +54,14 @@
 </div>
 
 <main id="app" hidden>
+  <section class="wide">
+    <div class="row">
+      <h2 style="margin:0">Shifts in the next 24 hours</h2>
+      <button id="cancelButton" type="button">An attendant just cancelled</button>
+      <span class="hint" id="readerNote"></span>
+    </div>
+    <div class="board" id="board"></div>
+  </section>
   <section>
     <h2>Chat as a caregiver</h2>
     <label class="hint" for="person">Who are you?</label>
@@ -54,7 +71,7 @@
       <input id="text" maxlength="1000" placeholder="Type a message, e.g. Aaj nahi aa paungi" autocomplete="off" required>
       <button type="submit">Send</button>
     </form>
-    <p class="hint">Replies are a placeholder until the agents arrive in week 2.</p>
+    <p class="hint">Pick someone who was just asked to cover a shift and answer for them: Haan, Nahi, or "Haan par 9 baje ke baad".</p>
   </section>
   <section>
     <h2>Live timeline</h2>
@@ -72,6 +89,10 @@ async function boot() {
   const info = await me.json();
   $("status").textContent = `${info.agency} · clock runs ${info.clock_scale}× fast`;
   $("app").hidden = false;
+  $("readerNote").textContent = info.reader === "model"
+    ? "Messages are read by a model."
+    : "No model key is set, so messages are read by keyword matching.";
+  loadBoard();
 
   const people = await (await api("/api/people?role=caregiver")).json();
   $("person").replaceChildren(...people.map((p) => new Option(`${p.name} (${p.language})`, p.id)));
@@ -89,8 +110,32 @@ async function boot() {
     if (detail) { const small = document.createElement("small"); small.textContent = detail; item.append(small); }
     $("timeline").prepend(item);
     if (event.type.startsWith("message.")) loadChat();
+    if (event.type.startsWith("shift.") || event.type.startsWith("offer.")) loadBoard();
   };
 }
+
+async function loadBoard() {
+  const shifts = await (await api("/api/shifts")).json();
+  $("board").replaceChildren(...shifts.map((shift) => {
+    const card = document.createElement("div");
+    card.className = "shift";
+    const time = new Date(shift.starts_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const title = document.createElement("b");
+    title.textContent = `${shift.client} · ${time}`;
+    const who = document.createElement("span");
+    who.textContent = shift.caregiver || (shift.status === "searching" ? `asking ${shift.open_offers}` : "nobody");
+    const pill = document.createElement("span");
+    pill.className = `pill ${shift.status}`;
+    pill.textContent = shift.status;
+    card.append(title, who, document.createElement("br"), pill);
+    if (shift.escalation_reason) card.title = shift.escalation_reason;
+    return card;
+  }));
+}
+
+$("cancelButton").addEventListener("click", async () => {
+  await api("/api/demo/cancel", { method: "POST" });
+});
 
 async function loadChat() {
   const messages = await (await api(`/api/chat/messages?person_id=${$("person").value}`)).json();
