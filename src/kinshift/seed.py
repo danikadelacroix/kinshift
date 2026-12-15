@@ -48,15 +48,24 @@ SKILLS = ["elder care", "post-surgery care", "dementia care", "bedridden care", 
 LANGUAGES = ["hindi", "hinglish", "hinglish", "english"]
 
 
-async def seed_demo_agency(conn: AsyncConnection, tenant_id: UUID, *, seed: int = 7) -> dict:
-    """Fill a tenant with the demo agency. The caller has already set the tenant."""
+async def seed_demo_agency(conn: AsyncConnection, tenant_id: UUID, *, seed: int = 7,
+                           caregivers: int = 40, clients: int = 25, days: int = DAYS) -> dict:
+    """Fill a tenant with the demo agency. The caller has already set the tenant.
+
+    Each client has one regular caregiver, so there must be at least as many
+    caregivers as clients; the rest are free to cover cancellations.
+    """
+    if not clients <= caregivers <= len(CAREGIVER_NAMES) or clients > len(CLIENT_NAMES):
+        raise ValueError("need clients <= caregivers, within the lists of names")
     rng = random.Random(seed)
-    today = (await clock.now(conn, tenant_id)).astimezone(TIMEZONE).date()
+    now = await clock.now(conn, tenant_id)
+    today = now.astimezone(TIMEZONE).date()
+    caregiver_count, client_count = caregivers, clients
 
     people: list[dict] = [_person(tenant_id, "owner", "Agency owner", 0, rng)]
     caregivers = []
-    for index, name in enumerate(CAREGIVER_NAMES, start=1):
-        female = index <= 30
+    for index, name in enumerate(CAREGIVER_NAMES[:caregiver_count], start=1):
+        female = index <= caregiver_count * 3 // 4
         person = _person(tenant_id, "caregiver", f"{name} {chr(64 + rng.randint(1, 26))}.",
                          index, rng)
         person["attrs"] = to_json({
@@ -70,7 +79,7 @@ async def seed_demo_agency(conn: AsyncConnection, tenant_id: UUID, *, seed: int 
     people += caregivers
 
     clients, shifts = [], []
-    for index, name in enumerate(CLIENT_NAMES):
+    for index, name in enumerate(CLIENT_NAMES[:client_count]):
         family = _person(tenant_id, "family", FAMILY_NAMES[index], 100 + index, rng)
         people.append(family)
         area, pincode = rng.choice(AREAS)
@@ -89,13 +98,17 @@ async def seed_demo_agency(conn: AsyncConnection, tenant_id: UUID, *, seed: int 
         # Each client has one regular caregiver, so nobody is double-booked and
         # fifteen caregivers stay free to cover cancellations.
         regular = caregivers[index]
-        for day in range(DAYS):
+        for day in range(days):
             start_time = time(20, 0) if night else time(8, 0)
             starts = datetime.combine(today + timedelta(days=day), start_time, TIMEZONE)
+            ends = starts + timedelta(hours=12)
+            # A shift that began before the agency was set up is already under
+            # way, or over; it must not be treated as a no-show.
+            status = "completed" if ends <= now else "checked_in" if starts <= now else "scheduled"
             shifts.append({
                 "id": uuid4(), "t": tenant_id, "client_id": client["id"],
-                "caregiver_id": regular["id"], "starts_at": starts,
-                "ends_at": starts + timedelta(hours=12),
+                "caregiver_id": regular["id"], "starts_at": starts, "ends_at": ends,
+                "status": status, "checked_in_at": starts if status != "scheduled" else None,
             })
 
     await conn.execute(
@@ -114,8 +127,9 @@ async def seed_demo_agency(conn: AsyncConnection, tenant_id: UUID, *, seed: int 
     )
     await conn.execute(
         text(
-            "INSERT INTO shifts (id, tenant_id, client_id, caregiver_id, starts_at, ends_at) "
-            "VALUES (:id, :t, :client_id, :caregiver_id, :starts_at, :ends_at)"
+            "INSERT INTO shifts (id, tenant_id, client_id, caregiver_id, starts_at, ends_at, "
+            "status, checked_in_at) VALUES (:id, :t, :client_id, :caregiver_id, :starts_at, "
+            ":ends_at, :status, :checked_in_at)"
         ),
         shifts,
     )

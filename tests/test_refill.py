@@ -69,6 +69,20 @@ async def test_check_17_nobody_is_asked_to_work_back_to_back_shifts(agency: Agen
     assert rested in asked
 
 
+async def test_found_by_the_simulator_a_shift_just_finished_also_counts_for_rest(
+    agency: Agency,
+) -> None:
+    tired = agency.spare[0]
+    finished = await agency.add_shift(START - timedelta(hours=10), tired)  # ends in two hours
+    async with agency.db.transaction(agency.tenant) as conn:
+        await conn.execute(text("UPDATE shifts SET status = 'completed' WHERE id = :s"),
+                           {"s": finished})
+
+    await cancelled(agency)
+
+    assert tired not in await agency.offers()
+
+
 async def test_check_3_waves_ask_three_then_five_and_earlier_offers_stay_open(
     agency: Agency,
 ) -> None:
@@ -283,3 +297,51 @@ async def test_check_15_someone_with_nothing_open_gets_a_neutral_reply(agency: A
     assert agency.reader.calls == [], "the model is not called"
     assert len(await agency.sent_to(agency.family)) == 1
     assert len(await agency.events("owner.notified")) == 1
+
+
+async def test_found_by_the_simulator_nobody_is_told_the_same_thing_twice_in_a_minute(
+    agency: Agency,
+) -> None:
+    await cancelled(agency)
+    late = agency.spare[1]
+    await agency.says(agency.spare[0], YES)      # `late` is told the shift is filled
+    told = len(await agency.sent_to(late))
+
+    await agency.says(late, YES)                 # five seconds later she says yes
+
+    assert len(await agency.sent_to(late)) == told, "not told 'filled' a second time"
+
+
+async def test_found_by_the_simulator_two_offers_at_the_same_hour_can_be_told_apart(
+    agency: Agency,
+) -> None:
+    """Two shifts starting together in the same area produced two identical
+    messages, so the caregiver could not tell they were separate offers."""
+    async with agency.db.transaction(agency.tenant) as conn:
+        other_client = (await conn.execute(text(
+            "INSERT INTO clients (tenant_id, name, pincode, prefs) VALUES "
+            "(:t, 'Mrs Gupta', '122016', "
+            "'{\"caregiver_gender\": \"any\", \"area\": \"Sector 21\"}')"
+            " RETURNING id"), {"t": agency.tenant})).scalar_one()
+        other_shift = (await conn.execute(text(
+            "INSERT INTO shifts (tenant_id, client_id, starts_at, ends_at, status) "
+            "SELECT tenant_id, :c, starts_at, ends_at, 'open' FROM shifts WHERE id = :s "
+            "RETURNING id"), {"c": other_client, "s": agency.shift})).scalar_one()
+        await shift_monitor.start_search(conn, agency.tenant, other_shift)
+    await cancelled(agency)
+
+    offers = [m for m in await agency.sent_to(agency.spare[0]) if "khaali hai" in m]
+    assert len(offers) == 2 and offers[0] != offers[1]
+
+
+async def test_found_by_the_simulator_the_holding_reply_is_not_repeated_within_a_minute(
+    agency: Agency,
+) -> None:
+    someone = agency.spare[5]                    # nothing is open for her
+    await agency.says(someone, HUH)
+    assert len(await agency.sent_to(someone)) == 1
+
+    await agency.says(someone, HUH)              # a few seconds later
+
+    assert len(await agency.sent_to(someone)) == 1
+    assert len(await agency.events("owner.notified")) == 2, "the owner still hears about both"

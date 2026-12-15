@@ -4,7 +4,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from kinshift import events, jobs, seed, tenants
+from kinshift import events, jobs, seed, shift_monitor, tenants
 from kinshift.config import Settings
 from kinshift.db import Database, set_tenant
 
@@ -30,12 +30,19 @@ async def create(db: Database, settings: Settings) -> tuple[UUID, str]:
                 "model_call_cap": settings.sandbox_model_call_cap,
                 # There are no real caregivers in a sandbox, so replies are simulated.
                 "simulate_replies": True,
+                "sim_seed": secrets.randbelow(1_000_000),
+                # Everyone confirms and arrives unless the visitor arranges otherwise.
+                "sim_reliable": True,
             },
             access_token=token,
             expires_at=datetime.now(UTC) + timedelta(seconds=settings.sandbox_ttl_seconds),
         )
         await set_tenant(conn, tenant_id)
-        counts = await seed.seed_demo_agency(conn, tenant_id)
+        # Fewer clients than the full demo agency, so more caregivers are free.
+        # With 25 clients only about three people could be asked about a night
+        # shift, and most demo cancellations ended with the owner being told.
+        counts = await seed.seed_demo_agency(conn, tenant_id, clients=16)
+        await shift_monitor.schedule_shift_timers(conn, tenant_id)
         await events.record(
             conn,
             tenant_id,

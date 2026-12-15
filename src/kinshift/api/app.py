@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from kinshift import events, gateway, handlers, sandbox, tenants
+from kinshift import events, gateway, handlers, sandbox, shift_monitor, tenants
 from kinshift.config import Settings
 from kinshift.db import Database, from_json
 from kinshift.llm import Reader, reader_from_settings
@@ -42,8 +42,8 @@ def create_app(
         stop = asyncio.Event()
         task = None
         if settings.inline_worker:
-            plain, staged = handlers.build(reader)
-            worker = Worker(db, plain, staged=staged,
+            plain, staged, on_failure = handlers.build(reader)
+            worker = Worker(db, plain, staged=staged, on_failure=on_failure,
                             visibility_seconds=settings.job_visibility_seconds)
             task = asyncio.create_task(worker.run_forever(stop))
         yield
@@ -174,19 +174,19 @@ def create_app(
 
     @app.get("/api/shifts")
     async def shifts(tenant_id: Tenant) -> list[dict]:
-        """Shifts starting in the next 24 hours, soonest first."""
+        """Shifts under way or starting in the next 24 hours, soonest first."""
         async with db.transaction(tenant_id) as conn:
             rows = await conn.execute(
                 text(
                     """
-                    SELECT s.id, s.status, s.starts_at, s.escalation_reason,
+                    SELECT s.id, s.status, s.starts_at, s.escalation_reason, s.reminded_at,
                            c.name AS client, p.name AS caregiver,
                            (SELECT count(*) FROM offers o
                             WHERE o.shift_id = s.id AND o.status = 'sent') AS open_offers
                     FROM shifts s
                     JOIN clients c ON c.id = s.client_id
                     LEFT JOIN people p ON p.id = s.caregiver_id
-                    WHERE s.starts_at > tenant_now(:t)
+                    WHERE s.ends_at > tenant_now(:t)
                       AND s.starts_at <= tenant_now(:t) + interval '24 hours'
                     ORDER BY s.starts_at, c.name
                     """
@@ -196,6 +196,7 @@ def create_app(
             return [
                 {"id": str(r.id), "status": r.status, "starts_at": r.starts_at.isoformat(),
                  "client": r.client, "caregiver": r.caregiver, "open_offers": r.open_offers,
+                 "reminded": r.reminded_at is not None,
                  "escalation_reason": r.escalation_reason}
                 for r in rows
             ]
@@ -233,6 +234,71 @@ def create_app(
                 ),
             )
         return {"shift_id": str(shift.id)}
+
+    @app.post("/api/demo/no-show", status_code=202)
+    async def demo_no_show(tenant_id: Tenant) -> dict:
+        """The sandbox's "a caregiver does not turn up" button.
+
+        It adds one short shift starting in twenty sandbox minutes, booked to a
+        free caregiver who has confirmed. The shift itself is then left alone:
+        only the simulated arrival is removed, so fifteen minutes after the
+        start the ordinary no-show timer finds nobody there.
+        """
+        async with db.transaction(tenant_id) as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                        WITH slot AS (
+                            SELECT tenant_now(:t) + interval '20 minutes' AS starts_at,
+                                   tenant_now(:t) + interval '4 hours 20 minutes' AS ends_at
+                        )
+                        INSERT INTO shifts (tenant_id, client_id, caregiver_id, starts_at,
+                                            ends_at, status, confirmed_at)
+                        SELECT :t, c.id, p.id, slot.starts_at, slot.ends_at, 'confirmed',
+                               tenant_now(:t)
+                        FROM slot,
+                             LATERAL (
+                                -- an extra visit for the client with the fewest shifts
+                                SELECT c.id FROM clients c
+                                WHERE c.family_id IS NOT NULL
+                                ORDER BY (SELECT count(*) FROM shifts s
+                                          WHERE s.client_id = c.id), c.name
+                                LIMIT 1) c,
+                             LATERAL (
+                                SELECT p.id FROM people p
+                                WHERE p.role = 'caregiver' AND NOT EXISTS (
+                                    SELECT 1 FROM shifts s WHERE s.caregiver_id = p.id
+                                      AND s.starts_at < slot.ends_at + :rest * interval '1 hour'
+                                      AND s.ends_at > slot.starts_at - :rest * interval '1 hour')
+                                ORDER BY p.phone LIMIT 1) p
+                        RETURNING id, caregiver_id
+                        """
+                    ),
+                    {"t": tenant_id, "rest": shift_monitor.REST_HOURS},
+                )
+            ).first()
+            if row is None:
+                raise HTTPException(409, "Nobody is free to be booked for a new shift.")
+            caregiver = (
+                await conn.execute(text("SELECT name FROM people WHERE id = :p"),
+                                   {"p": row.caregiver_id})
+            ).scalar_one()
+            await shift_monitor.schedule_shift_timers(conn, tenant_id, row.id)
+            # The simulator would make this caregiver arrive. Take that one
+            # simulated arrival away: this is the person who does not turn up.
+            await conn.execute(
+                text("DELETE FROM jobs WHERE tenant_id = :t AND kind = 'sim_say' "
+                     "AND status = 'queued' AND payload->>'shift_id' = :s"),
+                {"t": tenant_id, "s": str(row.id)},
+            )
+            await events.record(
+                conn, tenant_id, "demo.shift_added", subject_type="shift",
+                subject_id=str(row.id),
+                reason=f"Demo: a shift starting in 20 minutes, booked to {caregiver}, "
+                       "who has confirmed but will not turn up",
+            )
+        return {"shift_id": str(row.id), "caregiver": caregiver}
 
     @app.get("/api/timeline")
     async def timeline(tenant_id: Tenant, after: int = Query(0, ge=0)) -> list[dict]:

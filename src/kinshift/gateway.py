@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import events, jobs, tenants
+from kinshift.db import to_json
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class Inbound:
     external_message_id: str
     body: str
     kind: str = "text"
+    # Set only by the simulator: what the simulated person meant by this message.
+    sim: dict | None = None
 
 
 async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
@@ -41,9 +44,9 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
             text(
                 """
                 INSERT INTO messages (tenant_id, conversation_id, direction, kind, body,
-                                      external_message_id, status, occurred_at)
+                                      external_message_id, status, occurred_at, sim)
                 VALUES (:t, :conversation, 'in', :kind, :body, :external, 'received',
-                        tenant_now(:t))
+                        tenant_now(:t), CAST(:sim AS jsonb))
                 ON CONFLICT (conversation_id, external_message_id)
                     WHERE direction = 'in' AND external_message_id IS NOT NULL
                     DO NOTHING
@@ -56,10 +59,16 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
                 "kind": message.kind,
                 "body": message.body,
                 "external": message.external_message_id,
+                "sim": to_json(message.sim) if message.sim else None,
             },
         )
     ).scalar_one_or_none()
     if message_id is None:
+        await events.record(
+            conn, message.tenant_id, "message.duplicate",
+            subject_type="conversation", subject_id=str(conversation_id),
+            reason="The channel delivered this message twice; the second copy was ignored",
+        )
         return None
 
     await events.record(
@@ -90,14 +99,32 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
 
 
 async def queue_reply(
-    conn: AsyncConnection, tenant_id: UUID, conversation_id: UUID, body: str, *, reason: str
-) -> int:
+    conn: AsyncConnection, tenant_id: UUID, conversation_id: UUID, body: str, *, reason: str,
+    not_if_just_said: bool = False,
+) -> int | None:
     """Put a reply in the outbox.
 
     Call this inside the transaction that decided to reply. The reply is sent by
     a separate job after that transaction commits, so a decision and its message
     are saved together and neither can exist without the other.
+
+    With `not_if_just_said`, the reply is dropped if this chat was sent exactly
+    the same words within the last minute. Two parts of the system can each have
+    a good reason to say "this shift is filled"; the person should hear it once.
     """
+    if not_if_just_said:
+        said = (
+            await conn.execute(
+                text(
+                    "SELECT 1 FROM messages WHERE conversation_id = :c AND direction = 'out' "
+                    "AND body = :body AND status <> 'cancelled' "
+                    "AND occurred_at > tenant_now(:t) - interval '1 minute' LIMIT 1"
+                ),
+                {"c": conversation_id, "body": body, "t": tenant_id},
+            )
+        ).first()
+        if said is not None:
+            return None
     message_id = (
         await conn.execute(
             text(
@@ -131,8 +158,9 @@ async def queue_reply(
 
 
 async def notify(
-    conn: AsyncConnection, tenant_id: UUID, person_id: UUID, body: str, *, reason: str
-) -> int:
+    conn: AsyncConnection, tenant_id: UUID, person_id: UUID, body: str, *, reason: str,
+    not_if_just_said: bool = False,
+) -> int | None:
     """Send a message to a person, on the chat they last used with us.
 
     Someone we have never spoken to gets a chat on the simulator channel; real
@@ -157,7 +185,8 @@ async def notify(
                 {"t": tenant_id, "p": person_id, "external": str(person_id)},
             )
         ).scalar_one()
-    return await queue_reply(conn, tenant_id, conversation_id, body, reason=reason)
+    return await queue_reply(conn, tenant_id, conversation_id, body, reason=reason,
+                             not_if_just_said=not_if_just_said)
 
 
 async def _conversation(conn: AsyncConnection, message: Inbound) -> UUID:

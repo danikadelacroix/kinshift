@@ -12,8 +12,8 @@ from kinshift.worker import Worker
 
 def _worker(db: Database, tenant: UUID) -> Worker:
     # These people have nothing open, so the reader is never asked.
-    plain, staged = handlers.build(ScriptedReader([]))
-    return Worker(db, plain, staged=staged, only_tenant=tenant)
+    plain, staged, on_failure = handlers.build(ScriptedReader([]))
+    return Worker(db, plain, staged=staged, on_failure=on_failure, only_tenant=tenant)
 
 
 async def _caregiver(db: Database, tenant: UUID) -> UUID:
@@ -58,7 +58,7 @@ async def test_a_repeated_delivery_is_saved_once(db: Database, tenant: UUID) -> 
     assert await _say(db, tenant, person, "Haan", message_id="wamid-1") is not None
     assert await _say(db, tenant, person, "Haan", message_id="wamid-1") is None
 
-    assert await _event_types(db, tenant) == ["message.received"]
+    assert await _event_types(db, tenant) == ["message.received", "message.duplicate"]
 
 
 async def test_follow_up_messages_are_read_together(db: Database, tenant: UUID) -> None:

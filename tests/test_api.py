@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from sqlalchemy import text
 
 from kinshift import handlers
 from kinshift.api.app import create_app
@@ -41,8 +42,9 @@ async def _start(client: httpx.AsyncClient, role: str = "family") -> tuple[UUID,
 
 async def _run(db: Database, tenant_id: UUID) -> None:
     await asyncio.sleep(0.2)  # the pause for follow-up messages passes
-    plain, staged = handlers.build(RuleBasedReader())
-    await Worker(db, plain, staged=staged, only_tenant=tenant_id).run_until_idle()
+    plain, staged, on_failure = handlers.build(RuleBasedReader())
+    await Worker(db, plain, staged=staged, on_failure=on_failure,
+                 only_tenant=tenant_id).run_until_idle()
 
 
 async def _send(
@@ -76,6 +78,7 @@ async def test_a_message_goes_in_and_every_step_shows_on_the_timeline(
     assert [event["type"] for event in timeline] == [
         "sandbox.created",
         "message.received",
+        "message.duplicate",
         "conversation.read",
         "message.queued",
         "owner.notified",
@@ -118,7 +121,7 @@ async def test_the_demo_button_cancels_a_shift_and_the_search_starts(
 ) -> None:
     tenant_id, _ = await _start(visitor)
     before = (await visitor.get("/api/shifts")).json()
-    assert before and all(shift["status"] == "scheduled" for shift in before)
+    assert before and {shift["status"] for shift in before} <= {"scheduled", "checked_in"}
 
     cancelled = (await visitor.post("/api/demo/cancel")).json()
     await _run(db, tenant_id)
@@ -140,3 +143,33 @@ async def test_a_sandbox_limits_model_calls_and_simulates_replies(
     async with db.transaction() as conn:
         settings = await tenants.settings(conn, tenant_id)
     assert settings["model_call_cap"] == 60 and settings["simulate_replies"] is True
+
+
+async def test_the_no_show_button_adds_a_shift_whose_caregiver_never_arrives(
+    db: Database, visitor: httpx.AsyncClient
+) -> None:
+    tenant_id, _ = await _start(visitor)
+
+    added = (await visitor.post("/api/demo/no-show")).json()
+
+    shift = next(s for s in (await visitor.get("/api/shifts")).json()
+                 if s["id"] == added["shift_id"])
+    assert shift["status"] == "confirmed" and shift["caregiver"]
+
+    # Forty sandbox minutes later: the start has passed and nobody has arrived.
+    async with db.transaction() as conn:
+        await conn.execute(
+            text("UPDATE tenants SET clock_epoch_virtual = clock_epoch_virtual "
+                 "+ interval '40 minutes' WHERE id = :t"), {"t": tenant_id})
+    await _run(db, tenant_id)
+
+    shift = next(s for s in (await visitor.get("/api/shifts")).json()
+                 if s["id"] == added["shift_id"])
+    # Still looking, or a simulated replacement has already said yes (and even arrived).
+    assert shift["status"] in ("searching", "confirmed", "checked_in")
+    assert shift["caregiver"] != added["caregiver"]
+    events_seen = (await visitor.get("/api/timeline")).json()
+    opened = [e for e in events_seen if e["type"] == "shift.opened"]
+    assert opened and "not arrived" in opened[0]["reason"]
+    assert any(e["type"] == "message.queued" and "family" in (e["reason"] or "").lower()
+               for e in events_seen)

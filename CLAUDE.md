@@ -13,6 +13,8 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 - `uv run ruff check .` lints.
 - `uv run uvicorn kinshift.api.main:app --reload --port 8765` serves the app.
 - `uv run python scripts/compare_readers.py` scores the readers on the sample replies.
+- `uv run python scripts/run_simulation.py --runs 300` runs simulated agencies
+  against the dev database and writes `docs/results/simulation.md`.
 
 ## Rules the design depends on
 
@@ -32,6 +34,14 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
   bookkeeping such as `locked_until`.
 - **Durations given in real seconds are stretched for scaled clocks** before they
   are stored (see `sandbox.create`).
+- **One lock order: the person, then the shift.** Anything a caregiver does
+  about a shift takes `_lock_person` before `_lock_shift`, so one person's
+  actions happen one at a time and cannot deadlock.
+- **The simulator only sends messages.** It never changes a shift, an offer or
+  a timer; its dice are keyed on phone numbers and shift times, never on
+  database ids, so a seed gives the same run every time.
+- **A bug the simulator finds becomes a failing test first**, named
+  `test_found_by_the_simulator_...`, and a row in the spec's amendments table.
 - **Demo and test data is invented.** No real names with phone numbers, no data
   from any employer, and no real customer conversations.
 
@@ -66,5 +76,10 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 - **Open:** no live model call has been made; with no `KINSHIFT_LLM_API_KEY` the
   sandbox reads messages with `RuleBasedReader` (keywords). The owner must supply
   a personal key, never an employer's.
-- **Week 3, next:** reminders, arrival check-in and no-show detection, the fuller
-  simulator, the Next.js front end, first deployment. Write spec 002 first.
+- **Week 3, done (spec 002, and section 6 of spec 001):** six holes in week 2
+  fixed; reminders, confirmation, check-in, no-show and check-out; simulated
+  caregivers with fixed habits; a scenario runner and eight rules checked after
+  every run (`simulator.py`, `tests/test_invariants.py`); a no-show button on the
+  test page.
+- **Week 4, next:** the Next.js front end and first deployment, moved from week 3.
+  Still missing: an owner's console to act on escalations and conditional yeses.

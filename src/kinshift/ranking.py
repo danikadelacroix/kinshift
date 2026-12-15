@@ -37,6 +37,9 @@ class Candidate:
     worked_with_client: bool
     busy: bool  # has another shift overlapping this one
     already_involved: bool  # cancelled this shift, or was already asked about it
+    # Decides the order between people with the same score. Database ids are
+    # random, so something stable (the phone number) keeps a run repeatable.
+    tie_break: str = ""
 
 
 @dataclass(frozen=True)
@@ -64,8 +67,9 @@ def excluded(need: Need, candidate: Candidate) -> str | None:
 def rank(need: Need, candidates: list[Candidate]) -> list[Ranked]:
     """Everyone who may be asked, best first. Ties are broken by id, so the
     order never depends on the order the candidates arrived in."""
-    ranked = [_score(need, c) for c in candidates if excluded(need, c) is None]
-    return sorted(ranked, key=lambda r: (-r.score, str(r.candidate_id)))
+    allowed = [c for c in candidates if excluded(need, c) is None]
+    allowed.sort(key=lambda c: (-_score(need, c).score, c.tie_break, str(c.id)))
+    return [_score(need, c) for c in allowed]
 
 
 def _score(need: Need, candidate: Candidate) -> Ranked:

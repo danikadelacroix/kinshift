@@ -63,12 +63,13 @@ async def open_items(conn: AsyncConnection, tenant_id: UUID, person_id: UUID) ->
         label = f"offer: {shift_type(row.starts_at, zone)} shift, {when(row.starts_at, zone)}"
         items.append(OpenItem("offer", row.shift_id, row.id, label))
 
+    # Their own shifts, from 36 hours before the start until the end.
     own = await conn.execute(
         text(
             """
-            SELECT id, starts_at FROM shifts
-            WHERE caregiver_id = :p AND status IN ('scheduled', 'confirmed')
-              AND starts_at > tenant_now(:t)
+            SELECT id, starts_at, status, reminded_at, confirmed_at FROM shifts
+            WHERE caregiver_id = :p AND status IN ('scheduled', 'confirmed', 'checked_in')
+              AND ends_at > tenant_now(:t)
               AND starts_at <= tenant_now(:t) + make_interval(hours => :horizon)
             ORDER BY starts_at, id
             """
@@ -76,25 +77,60 @@ async def open_items(conn: AsyncConnection, tenant_id: UUID, person_id: UUID) ->
         {"p": person_id, "t": tenant_id, "horizon": OWN_SHIFT_HORIZON_HOURS},
     )
     for row in own:
-        label = f"your shift: {shift_type(row.starts_at, zone)} shift, {when(row.starts_at, zone)}"
+        waiting = row.status == "scheduled" and row.reminded_at and not row.confirmed_at
+        note = " (reminder not yet answered)" if waiting else ""
+        label = (f"your shift{note}: {shift_type(row.starts_at, zone)} shift, "
+                 f"{when(row.starts_at, zone)}")
+        items.append(OpenItem("own_shift", row.id, None, label))
+
+    # A shift that was theirs until they went quiet or did not arrive. While it
+    # is still being searched for, they can have it back; once someone else has
+    # it, they are told so.
+    taken_away = await conn.execute(
+        text(
+            """
+            SELECT id, starts_at, status FROM shifts
+            WHERE cancelled_by = :p AND opened_because IN ('no_confirmation', 'no_show')
+              AND status IN ('searching', 'confirmed', 'checked_in')
+              AND ends_at > tenant_now(:t)
+            ORDER BY starts_at, id
+            """
+        ),
+        {"p": person_id, "t": tenant_id},
+    )
+    for row in taken_away:
+        note = "being covered" if row.status == "searching" else "now covered by someone else"
+        label = (f"your earlier shift ({note}): {shift_type(row.starts_at, zone)} shift, "
+                 f"{when(row.starts_at, zone)}")
         items.append(OpenItem("own_shift", row.id, None, label))
 
     return items
 
 
-async def recently_closed_offer(conn: AsyncConnection, person_id: UUID) -> bool:
-    """True if this person was asked about a shift that has since been filled or
-    closed. Lets a late "Haan" be answered with "already filled"."""
-    return (
+# How long after losing an offer a late "yes" is answered with "already filled".
+CLOSED_OFFER_HOURS = 12
+
+
+async def recently_closed_offer(conn: AsyncConnection, tenant_id: UUID,
+                                person_id: UUID) -> str | None:
+    """If this person was asked about a shift that has just been filled or closed,
+    and the shift is not over yet, return when that shift starts. Lets a late
+    "Haan" be answered with "already filled", without saying that to every
+    message they ever send."""
+    row = (
         await conn.execute(
             text(
                 """
-                SELECT EXISTS (
-                    SELECT 1 FROM offers
-                    WHERE caregiver_id = :p AND status IN ('withdrawn', 'expired')
-                )
+                SELECT s.starts_at, t.timezone
+                FROM offers o JOIN shifts s ON s.id = o.shift_id
+                JOIN tenants t ON t.id = s.tenant_id
+                WHERE o.caregiver_id = :p AND o.status IN ('withdrawn', 'expired')
+                  AND o.closed_at > tenant_now(:t) - make_interval(hours => :hours)
+                  AND s.ends_at > tenant_now(:t)
+                ORDER BY o.closed_at DESC LIMIT 1
                 """
             ),
-            {"p": person_id},
+            {"p": person_id, "t": tenant_id, "hours": CLOSED_OFFER_HOURS},
         )
-    ).scalar_one()
+    ).first()
+    return when(row.starts_at, ZoneInfo(row.timezone)) if row else None

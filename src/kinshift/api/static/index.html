@@ -38,6 +38,8 @@
   .pill.searching { background:#fff3d6; color:#8a5a00; }
   .pill.confirmed { background:#e4f5e9; color:#1e6b34; }
   .pill.escalated { background:#ffe6e8; color:#a8000f; }
+  .pill.checked_in { background:#dfeeff; color:#0b4a8f; }
+  .pill.reminded { background:#f1e8ff; color:#5b2a9d; }
   .row { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 </style>
 </head>
@@ -56,8 +58,9 @@
 <main id="app" hidden>
   <section class="wide">
     <div class="row">
-      <h2 style="margin:0">Shifts in the next 24 hours</h2>
+      <h2 style="margin:0">Shifts now and in the next 24 hours</h2>
       <button id="cancelButton" type="button">An attendant just cancelled</button>
+      <button id="noShowButton" type="button">A caregiver does not turn up</button>
       <span class="hint" id="readerNote"></span>
     </div>
     <div class="board" id="board"></div>
@@ -110,7 +113,7 @@ async function boot() {
     if (detail) { const small = document.createElement("small"); small.textContent = detail; item.append(small); }
     $("timeline").prepend(item);
     if (event.type.startsWith("message.")) loadChat();
-    if (event.type.startsWith("shift.") || event.type.startsWith("offer.")) loadBoard();
+    if (/^(shift|offer|demo)\./.test(event.type)) loadBoard();
   };
 }
 
@@ -125,8 +128,9 @@ async function loadBoard() {
     const who = document.createElement("span");
     who.textContent = shift.caregiver || (shift.status === "searching" ? `asking ${shift.open_offers}` : "nobody");
     const pill = document.createElement("span");
-    pill.className = `pill ${shift.status}`;
-    pill.textContent = shift.status;
+    const waiting = shift.status === "scheduled" && shift.reminded;
+    pill.className = `pill ${waiting ? "reminded" : shift.status}`;
+    pill.textContent = waiting ? "reminded, no answer yet" : shift.status.replace("_", " ");
     card.append(title, who, document.createElement("br"), pill);
     if (shift.escalation_reason) card.title = shift.escalation_reason;
     return card;
@@ -135,6 +139,11 @@ async function loadBoard() {
 
 $("cancelButton").addEventListener("click", async () => {
   await api("/api/demo/cancel", { method: "POST" });
+});
+
+$("noShowButton").addEventListener("click", async () => {
+  const response = await api("/api/demo/no-show", { method: "POST" });
+  if (response.ok) loadBoard();
 });
 
 async function loadChat() {

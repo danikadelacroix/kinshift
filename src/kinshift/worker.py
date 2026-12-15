@@ -14,7 +14,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import jobs
+from kinshift import events, jobs
 from kinshift.db import Database
 from kinshift.jobs import Job
 
@@ -35,12 +35,14 @@ class Worker:
         handlers: dict[str, Handler],
         *,
         staged: dict[str, StagedHandler] | None = None,
+        on_failure: dict[str, Handler] | None = None,
         visibility_seconds: float = 60.0,
         only_tenant: UUID | None = None,
     ) -> None:
         self.db = db
         self.handlers = handlers
         self.staged = staged or {}
+        self.on_failure = on_failure or {}
         self.visibility_seconds = visibility_seconds
         self.only_tenant = only_tenant
 
@@ -60,6 +62,7 @@ class Worker:
             # Its worker kept dying mid-run. Stop handing it out.
             async with self.db.transaction() as conn:
                 await jobs.mark_failed(conn, job.id, "worker died on every attempt")
+            await self._gave_up(job, "worker died on every attempt")
             return True
 
         try:
@@ -81,7 +84,25 @@ class Worker:
             async with self.db.transaction() as conn:
                 status = await jobs.mark_retry(conn, job.id, repr(exc), backoff)
             log.warning("job %s (%s) failed, now %s: %r", job.id, job.kind, status, exc)
+            if status == "failed":
+                await self._gave_up(job, repr(exc))
         return True
+
+    async def _gave_up(self, job: Job, error: str) -> None:
+        """A job has run out of attempts. Never let that pass in silence: put it
+        on the timeline and run the clean-up for that kind of job, if there is one."""
+        try:
+            async with self.db.transaction(job.tenant_id) as conn:
+                await events.record(
+                    conn, job.tenant_id, "job.failed", subject_type="job",
+                    subject_id=str(job.id),
+                    reason=f"A background job gave up after {job.attempts} attempts",
+                    data={"kind": job.kind, "error": error[:500]},
+                )
+                if job.kind in self.on_failure:
+                    await self.on_failure[job.kind](conn, job)
+        except Exception:
+            log.exception("could not clean up after failed job %s (%s)", job.id, job.kind)
 
     async def run_until_idle(self, *, advance_clock: bool = False, max_jobs: int = 10_000) -> int:
         """Run jobs until none is ready. Returns how many ran.

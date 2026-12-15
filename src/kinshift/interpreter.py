@@ -7,6 +7,7 @@ a safe outcome: the person is asked again or the owner is told.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,7 +17,9 @@ from kinshift import db
 from kinshift.llm import Reader
 from kinshift.router import OpenItem
 
-Intent = Literal["accept", "decline", "conditional", "cancel", "unclear"]
+Intent = Literal[
+    "accept", "decline", "conditional", "cancel", "confirm", "check_in", "check_out", "unclear"
+]
 
 # Which kind of open item each intent has to be about.
 ABOUT: dict[str, str] = {
@@ -24,6 +27,9 @@ ABOUT: dict[str, str] = {
     "decline": "offer",
     "conditional": "offer",
     "cancel": "own_shift",
+    "confirm": "own_shift",
+    "check_in": "own_shift",
+    "check_out": "own_shift",
 }
 
 
@@ -40,13 +46,23 @@ class Interpretation:
 
 UNCLEAR = Interpretation("unclear")
 
+# Seven or more digits in a row, allowing spaces and dashes: a phone number, an
+# ID number, a bank account. None of them help decide what a reply means.
+_LONG_NUMBER = re.compile(r"(?:\d[\s-]?){7,}")
+
+
+def mask_numbers(message: str) -> str:
+    return _LONG_NUMBER.sub("[number] ", message).strip()
+
 
 async def interpret(reader: Reader, messages: list[str], items: list[OpenItem]) -> Interpretation:
     if db.in_transaction():
         # Rule 3: a model call takes seconds and must never hold a lock that long.
         raise RuntimeError("A reader must not be called while a transaction is open.")
 
-    answer = await reader.read(messages, [item.label for item in items])
+    answer = await reader.read(
+        [mask_numbers(message) for message in messages], [item.label for item in items]
+    )
     try:
         form = Form.model_validate(json.loads(answer))
     except (ValueError, ValidationError):

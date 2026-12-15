@@ -4,10 +4,12 @@ An AI operations desk for home-care agencies: four agents that cover cancelled
 shifts, answer families, screen caregivers and check in on care, over chat in
 Hindi, Hinglish and English.
 
-**Status: week 2 of 12.** The first agent behaviour works: when a caregiver
-cancels, the shift monitor ranks replacements, asks them in waves, confirms
-exactly one, and tells the family. No real model reads messages yet; without an
-API key the sandbox uses keyword matching.
+**Status: week 3 of 12.** The first agent, the shift monitor, is complete. When
+a caregiver cancels, does not answer the reminder, or does not turn up, it ranks
+replacements, asks them in waves, confirms exactly one, and tells the family. It
+is tested by running whole simulated agencies and checking eight rules that must
+never break ([results](docs/results/simulation.md)). No real model reads
+messages yet; without an API key the sandbox uses keyword matching.
 
 ## Run it
 
@@ -68,7 +70,9 @@ Five rules shape the code.
 | `src/kinshift/clock.py` | The per-tenant clock |
 | `src/kinshift/events.py` | The event log behind the timeline |
 | `src/kinshift/seed.py`, `sandbox.py` | The demo agency (invented people only) and each visitor's private copy |
-| `src/kinshift/api/` | The HTTP API and the week-1 test page |
+| `src/kinshift/shift_monitor.py` | The shift monitor: refill, reminders, check-in, no-show |
+| `src/kinshift/sim.py`, `simulator.py` | Simulated caregivers, and the runner that plays out whole agencies and checks the rules |
+| `src/kinshift/api/` | The HTTP API and the test page |
 | `migrations/` | The schema, including the row-level security policies |
 
 ## Using a model
@@ -92,6 +96,6 @@ debrief in `docs/learn/` that explains every decision.
 
 ## Not built yet
 
-Reminders and check-in, the other three agents, voice notes, Telegram, the Google
-Sheet import, the owner's console, the real front end and deployment. The test
+The other three agents, voice notes, Telegram, the Google Sheet import, the
+owner's console, the real front end and deployment. The test
 page is a plain page, not the product's interface.

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
-from kinshift import clock, gateway, handlers
+from kinshift import clock, gateway, handlers, shift_monitor
 from kinshift.db import Database, to_json
 from kinshift.llm import ScriptedReader
 from kinshift.worker import Worker
@@ -23,15 +23,30 @@ NO = "Nahi"
 BUT = "par 9 baje ke baad"
 HUH = "kya?"
 GARBAGE = "~garbage~"
+COMING = "Haan aa rahi hoon"
+ARRIVED = "Pahunch gayi"
+LEAVING = "Nikal rahi hoon"
+BOOM = "~boom~"  # makes the stand-in reader fail, like a model that is down
 
 
 def _answer(messages: list[str], items: list[str]) -> str:
     """Stands in for the model: fixed phrases map to fixed forms."""
     said = " ".join(messages)
     offer = next((n for n, label in enumerate(items, 1) if label.startswith("offer")), None)
-    own = next((n for n, label in enumerate(items, 1) if label.startswith("your shift")), None)
+    # A shift taken away for silence comes first: that is the one "I'm coming" is about.
+    own = next((n for n, label in enumerate(items, 1) if label.startswith("your earlier")),
+               None) or next(
+        (n for n, label in enumerate(items, 1) if label.startswith("your")), None)
+    if BOOM in said:
+        raise RuntimeError("the model is down")
     if GARBAGE in said:
         return "this is not a form"
+    if said == COMING:
+        return json.dumps({"intent": "confirm", "item": own})
+    if said == ARRIVED:
+        return json.dumps({"intent": "check_in", "item": own})
+    if said == LEAVING:
+        return json.dumps({"intent": "check_out", "item": own})
     if said == CANCEL:
         return json.dumps({"intent": "cancel", "item": own})
     if said == YES:
@@ -55,8 +70,9 @@ class Agency:
     reader: ScriptedReader = field(default_factory=lambda: ScriptedReader(_answer))
 
     def worker(self) -> Worker:
-        plain, staged = handlers.build(self.reader)
-        return Worker(self.db, plain, staged=staged, only_tenant=self.tenant)
+        plain, staged, on_failure = handlers.build(self.reader)
+        return Worker(self.db, plain, staged=staged, on_failure=on_failure,
+                      only_tenant=self.tenant)
 
     async def say(self, person: UUID, body: str) -> None:
         async with self.db.transaction(self.tenant) as conn:
@@ -93,7 +109,9 @@ class Agency:
 
     async def shift_row(self, shift: UUID | None = None):
         return await self.one(
-            "SELECT status, caregiver_id, cancelled_by, search_wave, escalation_reason "
+            "SELECT status, caregiver_id, cancelled_by, search_wave, escalation_reason, "
+            "opened_because, reminded_at, confirmed_at, checked_in_at, checked_out_at, "
+            "extract(epoch FROM search_deadline - tenant_now(tenant_id)) AS deadline_in "
             "FROM shifts WHERE id = :s", s=shift or self.shift)
 
     async def offers(self, shift: UUID | None = None) -> dict[UUID, tuple[int, str]]:
@@ -127,8 +145,12 @@ class Agency:
 
 
 async def build_agency(db: Database, tenant: UUID, start: datetime, *, spares: int = 10,
-                       spare_attrs: dict | None = None) -> Agency:
-    """`start` is the tenant's current time. The shift begins three hours later."""
+                       spare_attrs: dict | None = None, timers: bool = False) -> Agency:
+    """`start` is the tenant's current time. The shift begins three hours later.
+
+    With `timers`, the shift gets its reminder, confirmation, no-show and end
+    timers, as every real shift does. The refill tests leave them off so that
+    nothing but the search is going on."""
     def attrs(reliability: float) -> str:
         return to_json({"gender": "female", "shift_types": ["day", "night"],
                         "reliability": reliability, "urgent_offers": True,
@@ -163,4 +185,7 @@ async def build_agency(db: Database, tenant: UUID, start: datetime, *, spares: i
         )
     agency = Agency(db, tenant, meena, family, client, uuid4(), spare)
     agency.shift = await agency.add_shift(start + timedelta(hours=3), meena)
+    if timers:
+        async with db.transaction(tenant) as conn:
+            await shift_monitor.schedule_shift_timers(conn, tenant, agency.shift)
     return agency

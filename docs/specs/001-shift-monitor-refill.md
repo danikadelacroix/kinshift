@@ -1,6 +1,6 @@
 # 001: The shift monitor refills a cancelled shift
 
-Status: **approved 14 Dec 2026.**
+Status: **approved 14 Dec 2026; section 6 amendments approved 14 Dec 2026.**
 
 ## 1. What it does
 
@@ -15,7 +15,9 @@ the reason.
 - R1. A shift never has two confirmed caregivers.
 - R2. The model never changes anything. It fills in a form; code decides.
 - R3. The model is never called while a database transaction is open.
-- R4. The model never sees a name or a phone number.
+- R4. What the model is shown about a person's open items never contains a name or a
+  phone number. Runs of 7 or more digits in the person's own messages are masked
+  before the model sees them. The rest of their message is passed as typed.
 - R5. A caregiver is never asked if they are already working at that time, if
   they are the one who cancelled, or if they fail a hard rule in section 3.2.
 - R6. Nothing the model writes is sent to anyone. Every message is a fixed
@@ -153,3 +155,31 @@ cancelling. The original caregiver turning up late. A daily limit on offers per
 caregiver. Family approval of a replacement. Voice notes. Telegram and WhatsApp.
 Replies written by the model. The owner's console (the owner "is told" through
 the timeline for now). The full simulator. Deployment.
+
+## 6. Amendments after the week 2 review
+
+A review of the built code found six holes. Each is fixed by changing this spec
+first, then adding a failing test, then the code.
+
+| # | What was wrong | New behaviour | Check |
+|---|---|---|---|
+| H1 | If a confirmed replacement cancelled, their offer stayed accepted, the database refused the next "yes", and the shift was stuck searching. | Cancelling a confirmed shift closes that caregiver's offer (status `cancelled`) and a fresh search starts. People asked in the first search are not asked again. | 18 |
+| H2 | "Busy" and the 8-hour rest rule were checked when asking, not when accepting, so one caregiver could accept two clashing shifts. | At the moment of accepting, the caregiver's other shifts are checked again. If they clash, nobody is confirmed by that reply, the offer is withdrawn, and they are told it is no longer available. | 19 |
+| H3 | A job that failed on every attempt was silent: the message went unanswered and nobody was told. | A job that gives up is recorded on the timeline. If it was reading a chat, the person gets the "coordinator will reply" message and the owner is told. If it was a search timer, the shift is escalated. | 20 |
+| H4 | A caregiver who once lost an offer got "this shift is filled" in reply to any later message, for ever. | That reply is given only within 12 hours of the offer closing and before the shift ends. After that they are treated as having nothing open. | 21 |
+| H5 | Rule 4 claimed more than the code did. | Rule 4 is reworded above, and long digit runs are masked. | 22 |
+| H6 | With no model configured, keyword matching used up the sandbox's model-call limit. | Only real model calls are counted. | 23 |
+
+New acceptance checks:
+
+18. A confirmed replacement cancels; a second replacement is confirmed for the same
+    shift.
+19. One caregiver accepts two clashing offers at the same moment: they are confirmed
+    for exactly one shift.
+20. A chat that cannot be read after every retry is answered with the neutral
+    message and the owner is told; a search timer that keeps failing escalates the
+    shift. Neither is silent.
+21. "Haan" within 12 hours of losing an offer gets "already filled". The same
+    message a day later gets the neutral reply.
+22. A phone number typed in a message does not reach the reader.
+23. With the keyword reader, the model-call count stays at zero.

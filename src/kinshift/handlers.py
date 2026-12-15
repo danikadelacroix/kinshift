@@ -12,16 +12,20 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import channels, events, router, shift_monitor, sim, tenants
-from kinshift.db import Database
+from kinshift import channels, events, gateway, router, shift_monitor, sim, tenants
+from kinshift.db import Database, from_json
 from kinshift.interpreter import interpret
 from kinshift.jobs import Job
 from kinshift.llm import Reader
+from kinshift.templates import render
 from kinshift.worker import Apply, Handler, StagedHandler
 
 
-def build(reader: Reader) -> tuple[dict[str, Handler], dict[str, StagedHandler]]:
-    """The handler tables for a worker, wired to the given reader."""
+def build(
+    reader: Reader,
+) -> tuple[dict[str, Handler], dict[str, StagedHandler], dict[str, Handler]]:
+    """The handler tables for a worker, wired to the given reader: plain
+    handlers, staged handlers, and what to do when a job of some kind gives up."""
 
     async def read_conversation(db: Database, job: Job) -> Apply | None:
         """Read everything new in one chat, together, and act on it.
@@ -35,7 +39,7 @@ def build(reader: Reader) -> tuple[dict[str, Handler], dict[str, StagedHandler]]
             messages = (
                 await conn.execute(
                     text(
-                        "SELECT id, body FROM messages WHERE conversation_id = :c "
+                        "SELECT id, body, sim FROM messages WHERE conversation_id = :c "
                         "AND direction = 'in' AND status = 'received' ORDER BY id"
                     ),
                     {"c": conversation_id},
@@ -50,11 +54,25 @@ def build(reader: Reader) -> tuple[dict[str, Handler], dict[str, StagedHandler]]
                 )
             ).scalar_one()
             items = await router.open_items(conn, job.tenant_id, person_id)
-            closed_offer = not items and await router.recently_closed_offer(conn, person_id)
-            may_ask = bool(items) and await _take_model_call(conn, job.tenant_id)
+            closed_offer = None if items else await router.recently_closed_offer(
+                conn, job.tenant_id, person_id
+            )
+            simulated = all(message.sim is not None for message in messages)
+            # A reader that costs nothing is not counted against the limit, and
+            # neither is a message whose meaning the simulator already knows.
+            may_ask = bool(items) and (
+                simulated or not reader.uses_model
+                or await _take_model_call(conn, job.tenant_id)
+            )
 
         bodies = [message.body for message in messages]
-        interpretation = await interpret(reader, bodies, items) if may_ask else None
+        meant = [from_json(message.sim) for message in messages if message.sim is not None]
+        if items and len(meant) == len(messages):
+            # Every message came from the simulator, which knows what its people
+            # mean. No reader is asked, so a simulated day costs nothing.
+            interpretation, may_ask = sim.meaning(meant[-1], items), True
+        else:
+            interpretation = await interpret(reader, bodies, items) if may_ask else None
 
         async def apply(conn: AsyncConnection) -> None:
             await shift_monitor.handle_reply(
@@ -70,9 +88,65 @@ def build(reader: Reader) -> tuple[dict[str, Handler], dict[str, StagedHandler]]
         "expire_sandbox": expire_sandbox,
         "next_wave": next_wave,
         "search_deadline": search_deadline,
+        "shift_reminder": shift_timer,
+        "shift_confirm_deadline": shift_timer,
+        "shift_no_show": shift_timer,
+        "shift_end": shift_timer,
         "sim_reply": sim.sim_reply,
+        "sim_say": sim.sim_say,
     }
-    return plain, {"read_conversation": read_conversation}
+    on_failure: dict[str, Handler] = {
+        "read_conversation": conversation_unreadable,
+        "next_wave": search_timer_failed,
+        "search_deadline": search_timer_failed,
+    }
+    return plain, {"read_conversation": read_conversation}, on_failure
+
+
+async def conversation_unreadable(conn: AsyncConnection, job: Job) -> None:
+    """Reading a chat failed on every attempt (the model was down, say). The
+    person still gets an answer, and the owner is told."""
+    conversation_id = UUID(job.payload["conversation_id"])
+    unread = (
+        await conn.execute(
+            text(
+                "UPDATE messages SET status = 'failed' WHERE conversation_id = :c "
+                "AND direction = 'in' AND status = 'received' RETURNING body"
+            ),
+            {"c": conversation_id},
+        )
+    ).all()
+    if not unread:
+        return
+    row = (
+        await conn.execute(
+            text(
+                "SELECT p.id, p.language FROM conversations c JOIN people p "
+                "ON p.id = c.person_id WHERE c.id = :c"
+            ),
+            {"c": conversation_id},
+        )
+    ).one()
+    await gateway.queue_reply(
+        conn, job.tenant_id, conversation_id,
+        render("coordinator_will_reply", row.language),
+        reason="The message could not be read, so a person will reply",
+        not_if_just_said=True,
+    )
+    await events.record(
+        conn, job.tenant_id, "owner.notified", subject_type="conversation",
+        subject_id=str(conversation_id),
+        reason="A message could not be read after several attempts",
+        data={"person_id": str(row.id), "messages": [m.body for m in unread]},
+    )
+
+
+async def search_timer_failed(conn: AsyncConnection, job: Job) -> None:
+    """A search timer kept failing. Do not leave the shift searching for ever."""
+    await shift_monitor.escalate(
+        conn, job.tenant_id, UUID(job.payload["shift_id"]),
+        "A search timer failed, so the shift was handed to the owner",
+    )
 
 
 async def _take_model_call(conn: AsyncConnection, tenant_id: UUID) -> bool:
@@ -91,13 +165,22 @@ async def _take_model_call(conn: AsyncConnection, tenant_id: UUID) -> bool:
     return taken is not None
 
 
+async def shift_timer(conn: AsyncConnection, job: Job) -> None:
+    await shift_monitor.shift_timer(
+        conn, job.tenant_id, job.kind, UUID(job.payload["shift_id"]),
+        UUID(job.payload["caregiver_id"]),
+    )
+
+
 async def next_wave(conn: AsyncConnection, job: Job) -> None:
-    await shift_monitor.send_wave(conn, job.tenant_id, UUID(job.payload["shift_id"]))
+    await shift_monitor.wave_timer(
+        conn, job.tenant_id, UUID(job.payload["shift_id"]), job.payload["round"]
+    )
 
 
 async def search_deadline(conn: AsyncConnection, job: Job) -> None:
-    await shift_monitor.escalate(
-        conn, job.tenant_id, UUID(job.payload["shift_id"]), "Nobody accepted before the deadline"
+    await shift_monitor.deadline_timer(
+        conn, job.tenant_id, UUID(job.payload["shift_id"]), job.payload["round"]
     )
 
 
