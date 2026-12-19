@@ -4,7 +4,9 @@ An AI operations desk for home-care agencies: four agents that cover cancelled
 shifts, answer families, screen caregivers and check in on care, over chat in
 Hindi, Hinglish and English.
 
-**Status: week 3 of 12.** The first agent, the shift monitor, is complete. When
+**Status: week 4 of 12.** There is a web app (a landing page where you play the
+caregiver being asked, and a sandbox screen) but it is not yet deployed
+anywhere. The first agent, the shift monitor, is complete. When
 a caregiver cancels, does not answer the reminder, or does not turn up, it ranks
 replacements, asks them in waves, confirms exactly one, and tells the family. It
 is tested by running whole simulated agencies and checking eight rules that must
@@ -25,11 +27,17 @@ uv sync
 ```
 
 ```bash
-uv run uvicorn kinshift.api.main:app --reload --port 8765
+(cd web && npm ci && npm run build)
 ```
 
-Open http://localhost:8765, press **Start a sandbox**, then **An attendant just
-cancelled**, and watch the shift get refilled.
+```bash
+KINSHIFT_WEB_DIR=web/out uv run uvicorn kinshift.api.main:app --port 8765
+```
+
+Open http://localhost:8765 and press **Cancel the next shift**: a caregiver
+cancels, and you answer the offer as the person asked to step in. The
+**/sandbox** page shows the shift board, every step with its reason, and a chat
+where you can write as anyone. You also need Node 24 for the build.
 
 `dev-db.sh` keeps a private Postgres in `./.pgdata` on port 54329, so it never
 touches any other database on the machine. Stop it with `./scripts/dev-db.sh stop`.
@@ -43,6 +51,14 @@ uv run pytest
 The tests start their own throwaway Postgres, so they need no setup. They run
 against a real database on purpose: row locks, `SKIP LOCKED` and row-level
 security do not exist in a fake.
+
+```bash
+cd web && npm test && npm run lint && npm run e2e
+```
+
+`npm test` checks the page wording and that every colour and size comes from
+the design tokens ([DESIGN.md](DESIGN.md)). `npm run e2e` drives the real app
+in a browser; it needs the dev database running and `npm run build` done first.
 
 ## How it is built
 
@@ -72,8 +88,10 @@ Five rules shape the code.
 | `src/kinshift/seed.py`, `sandbox.py` | The demo agency (invented people only) and each visitor's private copy |
 | `src/kinshift/shift_monitor.py` | The shift monitor: refill, reminders, check-in, no-show |
 | `src/kinshift/sim.py`, `simulator.py` | Simulated caregivers, and the runner that plays out whole agencies and checks the rules |
-| `src/kinshift/api/` | The HTTP API and the test page |
+| `src/kinshift/api/` | The HTTP API; it also serves the built web app |
+| `web/` | The web app: Next.js built to static files, which the API serves |
 | `migrations/` | The schema, including the row-level security policies |
+| `Dockerfile`, `fly.toml`, `.github/workflows/ci.yml` | One container image, its host config, and the checks run on every push |
 
 ## Using a model
 
@@ -96,6 +114,7 @@ debrief in `docs/learn/` that explains every decision.
 
 ## Not built yet
 
-The other three agents, voice notes, Telegram, the Google Sheet import, the
-owner's console, the real front end and deployment. The test
-page is a plain page, not the product's interface.
+The other three agents, voice notes, Telegram, the Google Sheet import and the
+owner's console. The web app is built but not deployed; the steps are in
+[docs/deploy.md](docs/deploy.md). Limits on visitors are kept in memory, so
+they hold only while the app runs as one process.

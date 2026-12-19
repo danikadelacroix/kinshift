@@ -1,0 +1,129 @@
+@import "tailwindcss";
+
+/* Every colour in the app is one of these tokens (DESIGN.md). This is the only
+   file where a raw colour value may appear. */
+:root {
+  --background: #f7f8f3;
+  --surface: #ffffff;
+  --foreground: #1a1c16;
+  --muted-foreground: #5b5f52;
+  --border: #e3e5db;
+  --accent: #c8ee3a;
+  --accent-foreground: #1a1c16;
+  --accent-text: #4f6b00;
+  --success: #1e7a3c;
+  --danger: #b42318;
+  --warning: #8a5a00;
+  --device: #1a1c16;
+  --bubble: #e9eae3;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121310;
+    --surface: #1c1e18;
+    --foreground: #ecede6;
+    --muted-foreground: #a3a796;
+    --border: #2e3127;
+    --accent: #c8ee3a;
+    --accent-foreground: #1a1c16;
+    --accent-text: #c8ee3a;
+    --success: #4bd98f;
+    --danger: #ff6b5e;
+    --warning: #ffb340;
+    --device: #34372c;
+    --bubble: #2e3127;
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  /* Tailwind's own palette, radii and shadows are switched off, so a class
+     like bg-zinc-100 or rounded-2xl does not exist. */
+  --color-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent-text: var(--accent-text);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-device: var(--device);
+  --color-bubble: var(--bubble);
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --radius-bubble: 18px;
+  --radius-pill: 9999px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --animate-arrive: arrive 200ms cubic-bezier(0.23, 1, 0.32, 1);
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+}
+
+/* The phone on the landing page. Its size and radii are the one place that is
+   off the spacing and radius scales: it is a picture of a device (DESIGN.md). */
+.device {
+  width: 22.5rem;
+  max-width: 100%;
+  padding: 10px;
+  border-radius: 44px;
+  background: var(--device);
+}
+
+.device-column {
+  width: 22.5rem;
+  max-width: 100%;
+}
+
+.device-screen {
+  display: flex;
+  flex-direction: column;
+  height: 40rem;
+  overflow: hidden;
+  border-radius: 34px;
+  background: var(--surface);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

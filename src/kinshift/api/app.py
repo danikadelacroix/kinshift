@@ -1,7 +1,10 @@
-"""The HTTP API. Week 1: start a sandbox, send a chat message, watch the timeline."""
+"""The HTTP API: sandboxes, chat, the shift board, the timeline, the demo
+buttons, and (when it has been built) the web app's pages."""
 
 import asyncio
 import json
+import time
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,7 +12,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -20,7 +23,6 @@ from kinshift.llm import Reader, reader_from_settings
 from kinshift.worker import Worker
 
 COOKIE = "kinshift_sandbox"
-STATIC = Path(__file__).parent / "static"
 
 
 class NewMessage(BaseModel):
@@ -45,6 +47,7 @@ def create_app(
             plain, staged, on_failure = handlers.build(reader)
             worker = Worker(db, plain, staged=staged, on_failure=on_failure,
                             visibility_seconds=settings.job_visibility_seconds)
+            app.state.worker = worker
             task = asyncio.create_task(worker.run_forever(stop))
         yield
         stop.set()
@@ -66,18 +69,63 @@ def create_app(
 
     Tenant = Annotated[UUID, Depends(current_tenant)]
 
-    @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
+    started: dict[str, deque[float]] = defaultdict(deque)
+
+    def visitor_address(request: Request) -> str:
+        if settings.trust_proxy and settings.visitor_address_header:
+            named = request.headers.get(settings.visitor_address_header, "").strip()
+            if named:
+                return named
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if settings.trust_proxy and forwarded:
+            # The last entry is the one our own proxy added; earlier ones are
+            # whatever the visitor chose to send.
+            return forwarded.split(",")[-1].strip()
+        return request.client.host if request.client else "unknown"
+
+    def too_many_from(address: str) -> bool:
+        now = time.monotonic()
+        recent = started[address]
+        while recent and now - recent[0] > settings.sandbox_window_seconds:
+            recent.popleft()
+        if len(recent) >= settings.sandbox_per_address:
+            return True
+        recent.append(now)
+        if len(started) > 10_000:  # forget addresses that have gone quiet
+            for key in [k for k, v in started.items() if not v or now - v[-1]
+                        > settings.sandbox_window_seconds]:
+                del started[key]
+        return False
 
     @app.get("/api/health")
-    async def health() -> dict:
+    async def health() -> JSONResponse:
         async with db.transaction() as conn:
             await conn.execute(text("SELECT 1"))
-        return {"ok": True}
+        worker = getattr(app.state, "worker", None)
+        if worker is None:
+            return JSONResponse({"ok": True, "worker": "elsewhere"})
+        if time.monotonic() - worker.last_looked > settings.worker_stale_seconds:
+            return JSONResponse({"ok": False, "worker": "stuck"}, status_code=503)
+        return JSONResponse({"ok": True, "worker": "running"})
 
     @app.post("/api/sandbox", status_code=201)
     async def start_sandbox(request: Request, response: Response) -> dict:
+        token = request.cookies.get(COOKIE)
+        if token:
+            async with db.transaction() as conn:
+                existing = await tenants.find_by_token(conn, token)
+            if existing is not None:
+                response.status_code = 200
+                return {"tenant_id": str(existing), "clock_scale": settings.sandbox_clock_scale}
+        if too_many_from(visitor_address(request)):
+            raise HTTPException(429, "You have started several sandboxes in a few minutes. "
+                                     "Try again shortly.")
+        async with db.transaction() as conn:
+            live = (await conn.execute(text(
+                "SELECT count(*) FROM tenants WHERE kind = 'sandbox' AND expires_at > now()"
+            ))).scalar_one()
+        if live >= settings.sandbox_max_live:
+            raise HTTPException(429, "The demo is busy. Try again in a few minutes.")
         tenant_id, token = await sandbox.create(db, settings)
         response.set_cookie(
             COOKIE,
@@ -201,39 +249,54 @@ def create_app(
                 for r in rows
             ]
 
+    async def cancel_next_shift(conn, tenant_id: UUID) -> UUID:
+        """Send "I can't come" as the caregiver booked on the next shift. It does
+        not touch the shift: the message goes through the same gateway as any
+        other, and the system does the rest."""
+        shift = (
+            await conn.execute(
+                text(
+                    """
+                    SELECT id, caregiver_id FROM shifts
+                    WHERE status = 'scheduled' AND caregiver_id IS NOT NULL
+                      AND starts_at > tenant_now(:t) + interval '1 hour'
+                    ORDER BY starts_at, id LIMIT 1
+                    """
+                ),
+                {"t": tenant_id},
+            )
+        ).first()
+        if shift is None:
+            raise HTTPException(409, "No scheduled shift is left to cancel.")
+        await gateway.receive(
+            conn,
+            gateway.Inbound(
+                tenant_id=tenant_id, person_id=shift.caregiver_id, channel="sim",
+                external_conversation_id=str(shift.caregiver_id),
+                external_message_id=f"demo-cancel-{shift.id}",
+                body="Aaj nahi aa paungi",
+            ),
+        )
+        return shift.id
+
     @app.post("/api/demo/cancel", status_code=202)
     async def demo_cancel(tenant_id: Tenant) -> dict:
-        """The sandbox's "attendant just cancelled" button.
-
-        It does not touch the shift. It sends a message as the booked caregiver,
-        through the same gateway as any other message, and the system does the rest.
-        """
+        """The sandbox's "a caregiver cancels" button."""
         async with db.transaction(tenant_id) as conn:
-            shift = (
-                await conn.execute(
-                    text(
-                        """
-                        SELECT id, caregiver_id FROM shifts
-                        WHERE status = 'scheduled' AND caregiver_id IS NOT NULL
-                          AND starts_at > tenant_now(:t) + interval '1 hour'
-                        ORDER BY starts_at, id LIMIT 1
-                        """
-                    ),
-                    {"t": tenant_id},
-                )
-            ).first()
-            if shift is None:
-                raise HTTPException(409, "No scheduled shift is left to cancel.")
-            await gateway.receive(
-                conn,
-                gateway.Inbound(
-                    tenant_id=tenant_id, person_id=shift.caregiver_id, channel="sim",
-                    external_conversation_id=str(shift.caregiver_id),
-                    external_message_id=f"demo-cancel-{shift.id}",
-                    body="Aaj nahi aa paungi",
-                ),
+            return {"shift_id": str(await cancel_next_shift(conn, tenant_id))}
+
+    @app.post("/api/demo/play", status_code=202)
+    async def demo_play(tenant_id: Tenant) -> dict:
+        """The landing page's demo: a shift is cancelled, and the visitor answers
+        its first offer themselves (spec 003, 3.3 item 7)."""
+        async with db.transaction(tenant_id) as conn:
+            shift_id = await cancel_next_shift(conn, tenant_id)
+            await conn.execute(
+                text("UPDATE tenants SET settings = settings || "
+                     "jsonb_build_object('visitor_shift', CAST(:s AS text)) WHERE id = :t"),
+                {"s": str(shift_id), "t": tenant_id},
             )
-        return {"shift_id": str(shift.id)}
+        return {"shift_id": str(shift_id)}
 
     @app.post("/api/demo/no-show", status_code=202)
     async def demo_no_show(tenant_id: Tenant) -> dict:
@@ -310,20 +373,41 @@ def create_app(
         """Server-sent events. The log is in the database, so a browser that
         reconnects just asks for everything after the last id it saw."""
         last = int(request.headers.get("last-event-id") or request.query_params.get("after") or 0)
+        ends = time.monotonic() + settings.stream_lifetime_seconds
 
         async def stream() -> AsyncIterator[str]:
             nonlocal last
-            while not await request.is_disconnected():
+            # Tell the browser to come back quickly once this stream ends.
+            yield "retry: 1000\n\n"
+            spoke = time.monotonic()
+            while time.monotonic() < ends and not await request.is_disconnected():
                 async with db.transaction(tenant_id) as conn:
                     batch = await events.list_after(conn, tenant_id, last)
                 for event in batch:
                     last = event.id
                     yield f"id: {event.id}\ndata: {json.dumps(_event_json(event))}\n\n"
+                    spoke = time.monotonic()
+                if time.monotonic() - spoke >= settings.stream_keepalive_seconds:
+                    yield ": keep-alive\n\n"  # a comment; browsers ignore it
+                    spoke = time.monotonic()
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(
             stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
         )
+
+    site = Path(settings.web_dir).resolve() if settings.web_dir else None
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def page(path: str) -> FileResponse:
+        """The built web app. A page is a file: `/sandbox` is `sandbox.html`."""
+        if site is None or path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        wanted = (site / (path or "index.html")).resolve()
+        for candidate in (wanted, wanted.with_name(wanted.name + ".html")):
+            if candidate.is_relative_to(site) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(site / "404.html", status_code=404)
 
     return app
 

@@ -1,0 +1,20 @@
+# Everything not needed to build the image. Above all: no secrets, no local data.
+.git
+.env
+.env.*
+.pgdata
+.venv
+.review
+.claude
+.pytest_cache
+.ruff_cache
+references
+docs
+tests
+hazir-plan.html
+**/__pycache__
+web/node_modules
+web/.next
+web/out
+web/test-results
+web/playwright-report

@@ -9,3 +9,7 @@ __pycache__/
 node_modules/
 .DS_Store
 hazir-plan.html
+references/
+.review/
+web/.next/
+web/out/

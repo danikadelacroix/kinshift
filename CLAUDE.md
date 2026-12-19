@@ -11,7 +11,15 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
 - `./scripts/dev-db.sh start|stop|reset` runs a private Postgres in `.pgdata` on port 54329.
 - `uv run pytest` runs the tests against their own throwaway Postgres.
 - `uv run ruff check .` lints.
-- `uv run uvicorn kinshift.api.main:app --reload --port 8765` serves the app.
+- `uv run uvicorn kinshift.api.main:app --reload --port 8765` serves the API.
+  Set `KINSHIFT_WEB_DIR=web/out` for it to serve the built web app too.
+- In `web/`: `npm run build` builds the static site into `web/out`, `npm test`
+  runs the unit tests, `npm run lint` lints, and `npm run e2e` runs the browser
+  tests (it starts the API itself; needs the dev database and a build).
+- `node review.mjs` and `node states.mjs` in `web/` write review screenshots to
+  `.review/` (app running on 8765).
+- `docker build -t kinshift:local .` builds the one image that is deployed;
+  `docs/deploy.md` has the rest.
 - `uv run python scripts/compare_readers.py` scores the readers on the sample replies.
 - `uv run python scripts/run_simulation.py --runs 300` runs simulated agencies
   against the dev database and writes `docs/results/simulation.md`.
@@ -57,6 +65,23 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
   `week-1-debrief.md`: what was built, every decision and why, what went wrong,
   honest weaknesses, interview questions, and exercises.
 
+## Design
+
+Read `DESIGN.md` before any UI work and follow it exactly. Use only its tokens:
+no raw hex, no off-scale spacing, no Tailwind colour classes. One primary button
+per screen. Real words and real states, never placeholder text or invented
+numbers. Build one slice, screenshot it at 390 and 1440 wide into `.review/`,
+read the screenshots and critique them against `DESIGN.md` before going on. If a
+design mistake repeats, add the rule that prevents it to `DESIGN.md`.
+
+## Web app
+
+- `web/AGENTS.md`: this Next.js is newer than most examples; read the bundled
+  docs in `web/node_modules/next/dist/docs/` before using an API.
+- The pages decide nothing. They show what the API returns and send what the
+  visitor did; anything that looks like a decision belongs in Python.
+- Limits on strangers are kept in memory, so they are right only with one process.
+
 ## Conventions
 
 - SQL is written by hand with `sqlalchemy.text`. asyncpg runs one statement per
@@ -81,5 +106,16 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
   caregivers with fixed habits; a scenario runner and eight rules checked after
   every run (`simulator.py`, `tests/test_invariants.py`); a no-show button on the
   test page.
-- **Week 4, next:** the Next.js front end and first deployment, moved from week 3.
-  Still missing: an owner's console to act on escalations and conditional yeses.
+- **Week 4, built but not deployed (spec 003):** the web app in `web/` (Next.js
+  static export served by the API): a landing page where the visitor plays the
+  caregiver in a live chat, and a sandbox screen. Limits on strangers, a
+  Dockerfile, a CI workflow, and `fly.toml`. **Nothing is deployed and CI has
+  never run**: the owner creates the Fly.io and Supabase accounts
+  (`docs/deploy.md`). The old test page is gone.
+- **Known problem on this laptop:** the installed Chrome quits 30 seconds after
+  the browser tests start it, so any run over 30 seconds fails. Cause unknown.
+  The fix is `npx playwright install chromium` and dropping `channel: "chrome"`
+  from `web/playwright.config.ts`, once the owner approves the download.
+- **Week 5, next:** deploy; the owner's console to act on escalations and
+  conditional yeses; fix the "fillable" measure and re-ask people whose offers
+  were withdrawn (`docs/results/uncovered-shifts.md`).

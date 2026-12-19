@@ -8,6 +8,7 @@ job is simply run again.
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
@@ -45,6 +46,8 @@ class Worker:
         self.on_failure = on_failure or {}
         self.visibility_seconds = visibility_seconds
         self.only_tenant = only_tenant
+        # When this worker last looked for work, for the health check.
+        self.last_looked = time.monotonic()
 
     async def claim(self) -> Job | None:
         async with self.db.transaction() as conn:
@@ -54,6 +57,7 @@ class Worker:
 
     async def run_once(self) -> bool:
         """Run one job if any is ready. Returns False when there was nothing to do."""
+        self.last_looked = time.monotonic()
         job = await self.claim()
         if job is None:
             return False

@@ -19,7 +19,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import gateway, jobs, tenants
+from kinshift import events, gateway, jobs, tenants
 from kinshift.interpreter import ABOUT, UNCLEAR, Interpretation
 from kinshift.jobs import Job
 from kinshift.router import OpenItem
@@ -40,8 +40,14 @@ SAY = {
 TWO_PARTS = {"hinglish": ("Haan", "par 9 baje ke baad"), "english": ("Yes", "but only after 9"),
              "hindi": ("हाँ", "पर 9 बजे के बाद")}
 
+# One-tap replies offered to a visitor. They may be playing a man or a woman,
+# so the yes is the bare word, which is not gendered.
+ONE_TAP = {"hinglish": ("Haan", "Nahi ho payega"), "english": ("Yes", "No, sorry"),
+           "hindi": ("हाँ", "नहीं हो पाएगा")}
+
 CONFIRM_AFTER_REMINDER_SECONDS = 10 * 60
 ARRIVE_BEFORE_START_SECONDS = 5 * 60
+VISITOR_HEAD_START_SECONDS = 30 * 60
 
 
 def roll(seed: int, *parts: object) -> float:
@@ -134,6 +140,12 @@ async def on_offer_sent(conn: AsyncConnection, tenant_id: UUID, offer_id: UUID) 
     ).one()
     who = await person_key(conn, row.caregiver_id)
     delay = persona(settings, who).reply_delay
+    if settings.get("visitor_shift") == str(row.shift_id):
+        # The landing page's demo: a visitor answers this shift's first offer
+        # themselves, and gets a head start on everyone else (spec 003, 3.3.7).
+        if await _visitor_plays(conn, tenant_id, row.caregiver_id, row.shift_id):
+            return
+        delay += VISITOR_HEAD_START_SECONDS
     if settings.get("sim_faults"):
         # Round to whole minutes so several replies land at the same instant,
         # and make some people answer long after the shift is likely filled.
@@ -143,6 +155,31 @@ async def on_offer_sent(conn: AsyncConnection, tenant_id: UUID, offer_id: UUID) 
             delay *= 6
     await jobs.enqueue(conn, tenant_id, "sim_reply", {"offer_id": str(offer_id)},
                        delay_seconds=delay)
+
+
+async def _visitor_plays(conn: AsyncConnection, tenant_id: UUID, person_id: UUID,
+                         shift_id: UUID) -> bool:
+    """True if this is the shift's first offer, which the visitor answers. Offers
+    go out best match first, so the visitor plays the best match."""
+    offers = (
+        await conn.execute(text("SELECT count(*) FROM offers WHERE shift_id = :s"),
+                           {"s": shift_id})
+    ).scalar_one()
+    if offers != 1:
+        return False
+    person = (
+        await conn.execute(text("SELECT name, language FROM people WHERE id = :p"),
+                           {"p": person_id})
+    ).one()
+    language = person.language if person.language in SAY["accept"] else "hinglish"
+    await events.record(
+        conn, tenant_id, "demo.visitor_plays", subject_type="person", subject_id=str(person_id),
+        reason="The visitor answers this offer themselves; nobody answers for them",
+        data={"person_id": str(person_id), "name": person.name, "language": language,
+              "shift_id": str(shift_id),
+              "replies": list(ONE_TAP[language])},
+    )
+    return True
 
 
 async def on_reminder_sent(conn: AsyncConnection, tenant_id: UUID, shift_id: UUID,
