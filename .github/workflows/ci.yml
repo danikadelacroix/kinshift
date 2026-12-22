@@ -92,3 +92,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t kinshift:ci .
+
+  # Only on main, and only after every check has passed: the image the machine
+  # pulls (scripts/deploy.sh). The repository is public and the image holds no
+  # secrets, so the image is public too.
+  publish:
+    name: Publish the image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, web, browser, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "$image:latest" -t "$image:${GITHUB_SHA::12}" .
+          docker push --all-tags "$image"

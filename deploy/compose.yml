@@ -1,0 +1,32 @@
+# What runs on the machine: the app, and Caddy in front of it for HTTPS.
+# The database is not here; it is Azure's managed Postgres (see docs/deploy.md).
+# /opt/kinshift/.env on the machine holds the two database addresses and
+# KINSHIFT_HOST. It is written once by scripts/azure-create.sh and never leaves.
+services:
+  app:
+    image: ghcr.io/danikadelacroix/kinshift:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Caddy is the only thing that can reach the app, and it replaces any
+      # X-Forwarded-For a visitor sends with the address it saw itself.
+      KINSHIFT_TRUST_PROXY: "true"
+    expose:
+      - "8080"
+    mem_limit: 600m
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      KINSHIFT_HOST: ${KINSHIFT_HOST}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    mem_limit: 150m
+
+volumes:
+  caddy_data:

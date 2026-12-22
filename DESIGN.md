@@ -52,7 +52,11 @@ wins over any tool's or skill's defaults.
 3. **Layout.** Left-aligned on a grid. Landing container 1200px, sandbox
    1440px. Gutters 16 / 24 / 32px (phone / tablet / desktop). Section padding
    64px desktop, 48px phone. Phone first: styles without a prefix are the
-   phone; checked at 390 and 1440.
+   phone; checked at 390, 1280 and 1440. A component that sits beside others
+   takes its shape from its own width (a container query), not the window's:
+   on a 1280 laptop a panel in a three-column page is narrower than the same
+   panel alone on a tablet. (Added 22 Dec 2026: the shift board cut names to
+   one letter at 1200 to 1400 wide, on the live site.)
 4. **Density.** Landing: comfortable. Sandbox: compact (rows 40px, body 14px).
    Never mixed on one screen.
 5. **Words.** Plain sentences, sentence case. A headline says what it is and
@@ -154,7 +158,7 @@ components, off-scale spacing or sizes, Tailwind's built-in colour classes.
 
 ## Verification (every screen, before it is called done)
 
-1. Screenshot 390x844 and 1440x900, light and dark, into `.review/` (not in
+1. Screenshot 390x844, 1280x800 and 1440x900, light and dark, into `.review/` (not in
    git), and read the images.
 2. Three critique passes, each written down before any file changes:
    structure and hierarchy; type and spacing against the scales; the ban list.

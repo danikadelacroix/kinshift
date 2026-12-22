@@ -124,6 +124,13 @@ process; the debrief records this as a known limit.
   app role, so row-level security applies exactly as in tests.
 - One always-on machine and one managed Postgres, within about ₹500 a month.
   The host is chosen after reading current prices, and recorded here.
+  **Chosen 22 Dec 2026: Azure, on the owner's Azure for Students credit.** A
+  small Linux machine in India South Central runs the container behind Caddy
+  (HTTPS), and Azure Database for PostgreSQL holds the data, reachable only
+  from that machine. (19 Dec's choice, Fly.io with Supabase, was dropped before
+  anything was created there.) Since a plain machine has no host watching the
+  health check, a job on the machine restarts the app when health fails twice.
+- CI publishes the image after the checks pass on `main`; a deploy pulls it.
 - CI on every push: ruff, pytest against Postgres, web lint, web tests, web build.
 
 ## 4. Acceptance checks

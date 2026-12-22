@@ -1,0 +1,30 @@
+#cloud-config
+# Runs once, the first time the machine starts.
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+swap:
+  filename: /swapfile
+  size: 1G
+write_files:
+  # Health answers 503 when the worker has stopped looking for work (spec 003,
+  # 3.3 item 5). Docker does not restart a container for that, so this does.
+  - path: /usr/local/bin/kinshift-watch
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      cd /opt/kinshift || exit 0
+      [ -f compose.yml ] || exit 0
+      docker compose exec -T app python -c "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://localhost:8080/api/health', timeout=10).status == 200 else 1)" && exit 0
+      sleep 30
+      docker compose exec -T app python -c "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://localhost:8080/api/health', timeout=10).status == 200 else 1)" && exit 0
+      logger -t kinshift "health check failed twice; restarting the app"
+      docker compose restart app
+  - path: /etc/cron.d/kinshift-watch
+    content: |
+      */2 * * * * root /usr/local/bin/kinshift-watch >/dev/null 2>&1
+runcmd:
+  - usermod -aG docker kinshift
+  - mkdir -p /opt/kinshift
+  - chown kinshift:kinshift /opt/kinshift

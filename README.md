@@ -4,9 +4,12 @@ An AI operations desk for home-care agencies: four agents that cover cancelled
 shifts, answer families, screen caregivers and check in on care, over chat in
 Hindi, Hinglish and English.
 
-**Status: week 4 of 12.** There is a web app (a landing page where you play the
-caregiver being asked, and a sandbox screen) but it is not yet deployed
-anywhere. The first agent, the shift monitor, is complete. When
+**Try it: https://kinshift.indiasouthcentral.cloudapp.azure.com** Press **Cancel the next shift** and answer
+the offer as the caregiver who is asked to step in.
+
+**Status: week 4 of 12.** The first agent, the shift monitor, is complete, with
+a web app in front of it: a landing page where you play the caregiver being
+asked, and a sandbox screen that shows every step. When
 a caregiver cancels, does not answer the reminder, or does not turn up, it ranks
 replacements, asks them in waves, confirms exactly one, and tells the family. It
 is tested by running whole simulated agencies and checking eight rules that must
@@ -91,7 +94,8 @@ Five rules shape the code.
 | `src/kinshift/api/` | The HTTP API; it also serves the built web app |
 | `web/` | The web app: Next.js built to static files, which the API serves |
 | `migrations/` | The schema, including the row-level security policies |
-| `Dockerfile`, `fly.toml`, `.github/workflows/ci.yml` | One container image, its host config, and the checks run on every push |
+| `Dockerfile`, `.github/workflows/ci.yml` | One container image; CI runs the checks on every push and publishes the image from `main` |
+| `deploy/`, `scripts/azure-create.sh`, `scripts/deploy.sh` | What runs on the Azure machine, and the two scripts that create it and update it |
 
 ## Using a model
 
@@ -115,6 +119,7 @@ debrief in `docs/learn/` that explains every decision.
 ## Not built yet
 
 The other three agents, voice notes, Telegram, the Google Sheet import and the
-owner's console. The web app is built but not deployed; the steps are in
+owner's console. No language model reads messages yet; the live site uses
+keyword matching and says so. How it is hosted is in
 [docs/deploy.md](docs/deploy.md). Limits on visitors are kept in memory, so
 they hold only while the app runs as one process.

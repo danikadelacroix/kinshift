@@ -15,7 +15,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
     },
     "confirmed": {
         "hinglish": "Dhanyavaad {name} ji. {when} ki shift aapki hai: {client}, {area}.",
-        "english": "Thank you {name}. The shift starting {when} is yours: {client}, {area}.",
+        "english": "Thank you {name}, the shift starting {when} is yours: {client}, {area}.",
         "hindi": "धन्यवाद {name} जी। {when} की शिफ्ट आपकी है: {client}, {area}।",
     },
     "filled": {
@@ -46,7 +46,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
     },
     "reminder_confirmed": {
         "hinglish": "Dhanyavaad {name} ji. Pahunchne par ek message kar dijiye.",
-        "english": "Thank you {name}. Please send a message when you arrive.",
+        "english": "Thank you {name}, please send a message when you arrive.",
         "hindi": "धन्यवाद {name} जी। पहुँचने पर एक संदेश कर दीजिए।",
     },
     "being_covered": {
@@ -95,7 +95,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
     },
     "cancel_acknowledged": {
         "hinglish": "Theek hai {name} ji, {when} ki shift se aapka naam hata diya hai.",
-        "english": "Understood {name}. You have been taken off the shift starting {when}.",
+        "english": "Understood {name}, you have been taken off the shift starting {when}.",
         "hindi": "ठीक है {name} जी, {when} की शिफ्ट से आपका नाम हटा दिया है।",
     },
     "clarify": {

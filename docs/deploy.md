@@ -1,10 +1,16 @@
 # Deploying Kinshift
 
-One Fly.io machine (Singapore) runs the container; the database is a free
-Supabase Postgres in the same region. About $3.69 a month for the machine.
+Kinshift runs on Azure, paid for by the owner's Azure for Students credit
+($100 to use within 12 months).
 
-Not yet tried end to end. Steps marked (unverified) rest on the hosts' docs,
-not on a run.
+| Piece | What | Cost |
+|---|---|---|
+| Machine | One small Linux machine (B2ats v2, 1 GB) in India South Central. It runs two containers: the app, and Caddy in front of it for HTTPS | Free hours for 12 months; its public address and disk come out of the credit |
+| Database | Azure Database for PostgreSQL (B1ms, 32 GB), reachable only from the machine's address, TLS only | Free hours for 12 months |
+| Image | Built by CI after the checks pass on `main`, published to `ghcr.io/danikadelacroix/kinshift` | Free |
+
+The subscription allows only a few regions; India South Central is the one in
+India.
 
 ## Try the container on a laptop first
 
@@ -16,71 +22,75 @@ With the dev database running (`./scripts/dev-db.sh start`):
       -e KINSHIFT_MIGRATIONS_URL=postgresql+asyncpg://kinshift_owner@host.docker.internal:54329/kinshift \
       kinshift:local
 
-Then open http://localhost:8770. This has been run, with the browser tests
-passing against it.
+Then open http://localhost:8770.
 
-## What only the owner does
+## Create everything, once
 
-Accounts, the card, passwords and secrets. Use a personal email, never a work
-one. Nobody else, including an assistant, should see the passwords.
+    az login
+    ./scripts/azure-create.sh
 
-### 1. Database (Supabase)
+It makes a resource group called `kinshift`, the machine, the database server,
+two database roles and the database. It can be run again safely: each step is
+skipped if its result exists.
 
-1. Create a project in the **Singapore** region. Save the database password
-   it asks for in a password manager.
-2. In Settings, turn the **Data API off**. Kinshift does not use it.
-3. Open the SQL editor, paste `scripts/hosted-db-setup.sql`, replace
-   `CHANGE_ME` with a second long random password, and run it.
-4. Press **Connect** and copy the **Session pooler** host (port 5432). It looks
-   like `aws-N-ap-southeast-1.pooler.supabase.com`, and cannot be guessed.
+**Passwords.** The script makes three random passwords (server admin, owner
+role, app role), sends them straight to Azure and to the machine, and never
+prints them or writes them on the laptop. The owner and app passwords live
+only in `/opt/kinshift/.env` on the machine (readable by one user). The admin
+password is kept nowhere; if it is ever needed, set a new one with
+`az postgres flexible-server update --admin-password`.
 
-The two addresses the app needs, with `REF` the project's reference, `HOST`
-the pooler host, and any special characters in a password percent-encoded:
-
-    KINSHIFT_MIGRATIONS_URL = postgresql+asyncpg://postgres.REF:PASSWORD_1@HOST:5432/postgres?ssl=require
-    KINSHIFT_DATABASE_URL   = postgresql+asyncpg://kinshift_app.REF:PASSWORD_2@HOST:5432/postgres?ssl=require
-
-Use the session pooler, not the direct address (IPv6 only on the free plan)
-and not the transaction pooler on port 6543 (it breaks prepared statements).
-
-### 2. Machine (Fly.io)
-
-    brew install flyctl
-    fly auth signup
-    fly launch --no-deploy --copy-config
-
-If the name `kinshift` is taken, accept the one offered; the address becomes
-`https://THAT-NAME.fly.dev`. Then set the two secrets. Typed like this they
-do not end up in your shell history:
-
-    fly secrets set --stage KINSHIFT_MIGRATIONS_URL="$(read -rs v; echo "$v")"
-    fly secrets set --stage KINSHIFT_DATABASE_URL="$(read -rs v; echo "$v")"
-
-(Each waits silently: paste the address, press Return.)
+**Access to the machine** is by an SSH key made for this purpose,
+`~/.ssh/kinshift_azure`. Whoever holds that file can deploy.
 
 ## Deploy
 
-    fly deploy
+Push to `main`, wait for CI to go green (it publishes the image), then:
 
-The container runs the migrations, then starts the app. If a migration fails
-the app does not start and Fly keeps the previous version running.
+    ./scripts/deploy.sh
+
+It copies `deploy/compose.yml` and `deploy/Caddyfile` to the machine, pulls the
+new image and restarts. The container runs the migrations as the owner role
+before the app starts as the app role. If a migration fails the container
+exits and Docker keeps retrying it; the site is down until that is fixed
+(a plain machine has no "keep the old version" as a managed host would).
 
 ## Check it
 
-    curl https://APP.fly.dev/api/health          # {"ok":true,"worker":"running"}
-    cd web && KINSHIFT_BASE_URL=https://APP.fly.dev npm run e2e
+    curl https://kinshift.indiasouthcentral.cloudapp.azure.com/api/health
+    cd web && KINSHIFT_BASE_URL=https://kinshift.indiasouthcentral.cloudapp.azure.com npm run e2e
 
 Then by hand (spec 003, check 26): the landing page to a confirmed
 replacement, timed against 60 seconds; the no-show button; a chat as a
 caregiver; the page on a phone.
 
+## Look inside
+
+    ssh -i ~/.ssh/kinshift_azure kinshift@kinshift.indiasouthcentral.cloudapp.azure.com
+    cd /opt/kinshift && docker compose ps && docker compose logs --tail 50 app
+
+## Watch the cost
+
+    az consumption usage list --query "[].{what:instanceName, cost:pretaxCost}" -o table
+
+or Cost Management in the Azure portal. Look a day or two after creating
+things: that is when it shows whether the free hours are being applied.
+
+## Stop paying for it
+
+    az group delete -n kinshift
+
+deletes the machine, the database and everything else in one go. It cannot be
+undone, and the data goes with it.
+
 ## Known limits
 
-- Sandbox limits are kept in memory, so they are right only with one machine
+- Sandbox limits are kept in memory, so they are right only with one process
   and reset on every deploy.
-- A free Supabase project pauses after a week with no activity. The worker
-  checks for jobs every moment the machine is up, which should count as
-  activity (unverified).
-- Whether a visitor can forge `Fly-Client-IP` is not stated in Fly's docs.
-  If they can, the per-visitor limit can be dodged; the total limit still holds.
-- (unverified) That the migrations run cleanly as Supabase's `postgres` role.
+- The free hours end 12 months after the subscription started. After that the
+  machine and the database are charged at full price unless they are deleted.
+- One machine: a deploy or a restart is a few seconds of downtime.
+- The machine is not patched automatically beyond Ubuntu's own unattended
+  security updates.
+- If the worker stops looking for work, health answers 503 and a job on the
+  machine restarts the app after two failed checks, about two minutes apart.

@@ -1,0 +1,19 @@
+"""The wording of what Kinshift sends."""
+
+import pytest
+
+from kinshift import templates
+
+# Demo people are shown as a first name and an initial, so a name can end in a
+# full stop. Found on the live site, 22 Dec 2026: "Thank you Jyoti X.. The shift..."
+BLANKS = {
+    "name": "Jyoti X.", "caregiver": "Jyoti X.", "client": "Mrs Malhotra",
+    "area": "Palam Vihar", "when": "22 Dec, 8:00 am", "type": "day",
+}
+EVERY = [(key, language) for key, versions in templates.TEMPLATES.items() for language in versions]
+
+
+@pytest.mark.parametrize("key,language", EVERY)
+def test_a_name_ending_in_an_initial_does_not_double_the_full_stop(key, language):
+    text = templates.render(key, language, **BLANKS)
+    assert ".." not in text and ".।" not in text, text

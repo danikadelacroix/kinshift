@@ -4,7 +4,7 @@
 import { chromium } from "@playwright/test";
 
 const BASE = process.env.BASE ?? "http://localhost:8765";
-const SIZES = { phone: { width: 390, height: 844 }, desktop: { width: 1440, height: 900 } };
+const SIZES = { phone: { width: 390, height: 844 }, laptop: { width: 1280, height: 800 }, desktop: { width: 1440, height: 900 } };
 const only = process.argv[2];
 
 const browser = await chromium.launch({ channel: "chrome" });

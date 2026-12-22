@@ -18,8 +18,11 @@ plan) is a private page: https://claude.ai/artifact/FrxDbq1xtUUkzhpukft2Su
   tests (it starts the API itself; needs the dev database and a build).
 - `node review.mjs` and `node states.mjs` in `web/` write review screenshots to
   `.review/` (app running on 8765).
-- `docker build -t kinshift:local .` builds the one image that is deployed;
-  `docs/deploy.md` has the rest.
+- `docker build -t kinshift:local .` builds the one image that is deployed.
+- `./scripts/deploy.sh` puts the newest published image on the live machine
+  (after CI is green on `main`); `./scripts/azure-create.sh` made the machine
+  and database and is safe to re-run. `docs/deploy.md` has the rest.
+- Live: https://kinshift.indiasouthcentral.cloudapp.azure.com
 - `uv run python scripts/compare_readers.py` scores the readers on the sample replies.
 - `uv run python scripts/run_simulation.py --runs 300` runs simulated agencies
   against the dev database and writes `docs/results/simulation.md`.
@@ -106,16 +109,20 @@ design mistake repeats, add the rule that prevents it to `DESIGN.md`.
   caregivers with fixed habits; a scenario runner and eight rules checked after
   every run (`simulator.py`, `tests/test_invariants.py`); a no-show button on the
   test page.
-- **Week 4, built but not deployed (spec 003):** the web app in `web/` (Next.js
-  static export served by the API): a landing page where the visitor plays the
+- **Week 4, done and live (spec 003):** the web app in `web/` (Next.js static
+  export served by the API): a landing page where the visitor plays the
   caregiver in a live chat, and a sandbox screen. Limits on strangers, a
-  Dockerfile, a CI workflow, and `fly.toml`. **Nothing is deployed and CI has
-  never run**: the owner creates the Fly.io and Supabase accounts
-  (`docs/deploy.md`). The old test page is gone.
+  Dockerfile and CI. Deployed 22 Dec 2026 on the owner's Azure for Students
+  credit: one small machine in India South Central (app + Caddy in Docker) and
+  Azure's managed Postgres, in the resource group `kinshift`. The free hours
+  end 12 months after the subscription started. The old test page is gone.
+- **Deploy access** is the SSH key `~/.ssh/kinshift_azure` on the owner's
+  laptop. Database passwords exist only in `/opt/kinshift/.env` on the machine;
+  never print that file.
 - **Known problem on this laptop:** the installed Chrome quits 30 seconds after
   the browser tests start it, so any run over 30 seconds fails. Cause unknown.
   The fix is `npx playwright install chromium` and dropping `channel: "chrome"`
   from `web/playwright.config.ts`, once the owner approves the download.
-- **Week 5, next:** deploy; the owner's console to act on escalations and
+- **Week 5, next:** the owner's console to act on escalations and
   conditional yeses; fix the "fillable" measure and re-ask people whose offers
   were withdrawn (`docs/results/uncovered-shifts.md`).

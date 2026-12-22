@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     # Behind a host's proxy every request seems to come from the proxy. Only
     # then is the visitor's address read from the header the proxy adds.
     trust_proxy: bool = False
-    # Some hosts name the visitor in a header of their own (Fly: Fly-Client-IP)
+    # Some hosts name the visitor in a header of their own (Fly.io: Fly-Client-IP)
     # and put their own address last in X-Forwarded-For. If set, this header is
     # read instead. Only safe when the proxy always sets it itself.
     visitor_address_header: str = ""
