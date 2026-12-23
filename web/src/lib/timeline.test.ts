@@ -17,7 +17,7 @@ function recordedEventTypes(): string[] {
   const found = new Set<string>();
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
-    const pattern = /"((?:shift|offer|message|owner|demo|sandbox|job|conversation)\.[a-z_]+)"/g;
+    const pattern = /"((?:shift|offer|message|owner|case|sim|demo|sandbox|job|conversation|enquiry|model)\.[a-z_]+)"/g;
     for (const match of source.matchAll(pattern)) found.add(match[1]);
   }
   // Written in the source as f"offer.{status}".
@@ -42,9 +42,53 @@ suite("check 22: every recorded step has words", () => {
     expect(line.reason).toBe("Nobody knows why");
   });
 
+  test("a step about a person says who", () => {
+    expect(describe(event("offer.declined", { who: "Seema F." })).who).toBe("Seema F.");
+    expect(describe(event("shift.search_started")).who).toBeNull();
+    expect(describe(event("shift.search_started", { who: null })).who).toBeNull();
+  });
+
   test("a message shows what was said", () => {
     expect(describe(event("message.queued", { data: { body: "Haan" } })).quote).toBe("Haan");
     expect(describe(event("shift.confirmed")).quote).toBeNull();
+  });
+});
+
+suite("check 128: a reply a model worded says so", () => {
+  test("a worded reply shows the model's wording under the API's sentence", () => {
+    const line = describe(event("message.worded", {
+      reason: "Worded by a language model, then checked.",
+      data: { conversation_id: "c", body: "Ji, kis samay ke liye chahiye?" },
+    }));
+    expect(line.title).toBe("Reply worded by a model");
+    expect(line.reason).toBe("Worded by a language model, then checked.");
+    expect(line.quote).toBe("Ji, kis samay ke liye chahiye?");
+    expect(line.unsent).toBeNull();
+  });
+
+  test("a refused draft shows the check's sentence, and the draft as not sent", () => {
+    const reason = "The model's draft was not sent: it held a number it was not given: 3. The fixed sentence went.";
+    const line = describe(event("message.draft_refused", {
+      reason,
+      data: { conversation_id: "c", draft: "Pehle 3 din alag rate hai. Kab chahiye?", rule: "numbers" },
+    }));
+    expect(line.title).toBe("Model’s draft refused");
+    expect(line.reason).toBe(reason);
+    // Never as a plain quote: a quote is something that was said.
+    expect(line.quote).toBeNull();
+    expect(line.unsent).toBe("Pehle 3 din alag rate hai. Kab chahiye?");
+  });
+
+  test("a model that did not answer, and a spent cap, each have a title", () => {
+    expect(describe(event("message.not_worded")).title).toBe("Reply not worded by a model");
+    expect(describe(event("model.limit_reached")).title).toBe("Model calls used up");
+    expect(describe(event("message.queued", { data: { body: "Haan" } })).unsent).toBeNull();
+  });
+
+  test("the model's steps are decisions, not delivery bookkeeping", () => {
+    for (const type of ["message.worded", "message.draft_refused", "message.not_worded", "model.limit_reached"]) {
+      expect(isDelivery(event(type))).toBe(false);
+    }
   });
 });
 

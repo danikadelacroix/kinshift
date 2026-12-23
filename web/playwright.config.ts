@@ -23,6 +23,16 @@ export default defineConfig({
     cwd: "..",
     url: `http://localhost:${PORT}/api/health`,
     reuseExistingServer: false,
-    env: { KINSHIFT_WEB_DIR: "web/out", KINSHIFT_SANDBOX_PER_ADDRESS: "1000" },
+    env: {
+      KINSHIFT_WEB_DIR: "web/out",
+      KINSHIFT_SANDBOX_PER_ADDRESS: "1000",
+      // These tests are about keywords and fixed sentences (spec 006, check
+      // 129). Empty values here win over `.env`, so a key kept there is never
+      // used, and a browser test never spends money.
+      KINSHIFT_LLM_API_KEY: "",
+      KINSHIFT_LLM_MODEL: "",
+      KINSHIFT_LLM_WRITER_MODEL: "",
+      KINSHIFT_LLM_BASE_URL: "",
+    },
   },
 });

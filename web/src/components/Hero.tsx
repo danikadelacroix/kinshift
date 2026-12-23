@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, type Message, type Shift } from "@/lib/api";
+import { ApiError, api, type Message, type Reading, type Shift } from "@/lib/api";
 import { useTimeline } from "@/lib/useTimeline";
 import { Button } from "./Button";
 import { Logo } from "./Logo";
+import { Caution, HowItIsRead } from "./ReadingNote";
 import { Thread } from "./Thread";
 
 type Stage =
@@ -27,6 +28,11 @@ export function Hero() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // How a typed message is read. The server says; this page shows its sentence.
+  const [reading, setReading] = useState<Reading | null>(null);
+  useEffect(() => {
+    api.reading().then(setReading).catch(() => {});
+  }, []);
 
   const who = useMemo(() => {
     const event = events.find((e) => e.type === "demo.visitor_plays" && e.data.shift_id === shiftId);
@@ -122,10 +128,13 @@ export function Hero() {
             </p>
           ) : null}
         </div>
-        <p className="max-w-[46ch] text-sm text-muted">
-          Everyone here is invented. An hour passes in a minute. Messages are read by keyword matching for
-          now; a language model comes later.
-        </p>
+        <div className="flex max-w-[46ch] flex-col gap-2 text-sm">
+          <p className="text-muted">
+            Everyone here is invented. An hour passes in a minute.
+            <HowItIsRead reader={reading?.reader} />
+          </p>
+          <Caution reader={reading?.reader} />
+        </div>
       </div>
 
       <div className="device-column flex flex-col items-center gap-4 justify-self-center lg:items-start lg:justify-self-end">
@@ -142,7 +151,7 @@ export function Hero() {
               <span className="text-xs font-medium">Kinshift</span>
             </div>
 
-            <div ref={screen} className="flex-1 overflow-y-auto px-3 py-4">
+            <div ref={screen} className="relative flex-1 overflow-y-auto px-3 py-4">
               {live && who ? <Thread messages={messages} /> : null}
               {live && !who ? <ThreadSkeleton /> : null}
               {!live ? (

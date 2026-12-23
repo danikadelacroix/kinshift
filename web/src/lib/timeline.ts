@@ -11,6 +11,10 @@ const TITLES: Record<string, string> = {
   "message.queued": "Reply written",
   "message.sent": "Reply sent",
   "message.cancelled": "Reply cancelled before sending",
+  "message.worded": "Reply worded by a model",
+  "message.draft_refused": "Model’s draft refused",
+  "message.not_worded": "Reply not worded by a model",
+  "model.limit_reached": "Model calls used up",
   "message.duplicate": "Duplicate message ignored",
   "conversation.read": "Messages read",
   "shift.cancelled": "Caregiver cancelled",
@@ -24,25 +28,59 @@ const TITLES: Record<string, string> = {
   "offer.withdrawn": "Offer withdrawn",
   "shift.confirmed": "Replacement confirmed",
   "shift.escalated": "Passed to the owner",
+  "shift.unfilled": "Shift closed without a caregiver",
   "shift.reclaimed": "Original caregiver is back",
   "shift.reminder_sent": "Reminder sent",
   "shift.attendance_confirmed": "Caregiver confirmed they are coming",
   "shift.checked_in": "Caregiver arrived",
   "shift.completed": "Shift completed",
   "owner.notified": "Owner told",
+  "case.opened": "Case opened for the owner",
+  "case.noted": "Added to an open case",
+  "case.closed": "Case settled",
+  "owner.search_again": "Owner started a new search",
+  "owner.assigned": "Owner assigned a caregiver",
+  "owner.closed_unfilled": "Owner closed the shift without a caregiver",
+  "owner.accepted_condition": "Owner accepted the condition",
+  "owner.turned_down": "Owner turned the condition down",
+  "owner.took_over": "Owner took over the chat",
+  "owner.wrote": "Owner wrote",
+  "owner.handed_back": "Owner handed the chat back",
+  "owner.marked_done": "Owner marked the chat as done",
+  "enquiry.opened": "Enquiry opened",
+  "enquiry.updated": "Details saved",
+  "enquiry.quoted": "Price told",
+  "enquiry.times_offered": "Callback times offered",
+  "enquiry.booked": "Callback booked",
+  "enquiry.handed_over": "Enquiry passed to the owner",
+  "enquiry.closed": "Enquiry closed",
+  "owner.closed_enquiry": "Owner closed the enquiry",
+  "demo.family_writes": "A simulated family is writing in",
+  "sim.owner_refused": "A simulated owner’s action was refused",
   "job.failed": "A background step failed",
 };
 
-export type Line = { title: string; reason: string | null; quote: string | null };
+export type Line = {
+  title: string;
+  who: string | null;
+  reason: string | null;
+  /** What was said. */
+  quote: string | null;
+  /** A model's draft that the check refused. It was never said, so it is
+   *  never shown as a quote. */
+  unsent: string | null;
+};
 
 /** One timeline row. An event type this page has never heard of still shows
  *  its reason, so a new kind of step is never hidden. */
 export function describe(event: TimelineEvent): Line {
-  const body = event.data?.body;
+  const { body, draft } = event.data ?? {};
   return {
     title: TITLES[event.type] ?? "Something else happened",
+    who: event.who ?? null,
     reason: event.reason,
     quote: typeof body === "string" && body ? body : null,
+    unsent: typeof draft === "string" && draft ? draft : null,
   };
 }
 
@@ -87,3 +125,7 @@ const day = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday
 /** A time on the agency's clock, which is India's: "8:00 pm". */
 export const timeOf = (iso: string) => clock.format(new Date(iso));
 export const dayOf = (iso: string) => day.format(new Date(iso));
+
+const dayAndMonth = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short" });
+/** A calendar day: "Tue 6 Jan". */
+export const dateOf = (iso: string) => `${dayOf(iso)} ${dayAndMonth.format(new Date(iso))}`;

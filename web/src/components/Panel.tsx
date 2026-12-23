@@ -8,7 +8,7 @@ export function Panel({ title, aside, children, className = "" }: { title: strin
         <h2 className="text-sm">{title}</h2>
         {aside ? <span className="text-xs text-muted">{aside}</span> : null}
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+      <div className="relative min-h-0 flex-1 overflow-y-auto">{children}</div>
     </section>
   );
 }

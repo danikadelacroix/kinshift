@@ -32,10 +32,10 @@ describe("values come from the tokens", () => {
     /^max-w-\[(1200|1440)px\]$/, // the two page widths
     /^max-w-\[(\d+)ch\]$/, // line length, checked below
     /^max-w-\[80%\]$/, // a chat bubble's widest
-    /^max-h-\[32rem\]$/, // a sandbox panel on a phone
+    /^max-h-\[32rem\]$/, // a sandbox panel on a phone, and a dialog's tallest
     /^leading-\[1\.(05|1)\]$/, // headline line-height
     /^scale-\[0\.98\]$/, // button press
-    /^grid-cols-\[[\d.a-z_(),]+\]$/, // column templates in fr and rem
+    /^grid-(cols|rows)-\[[\d.a-z_(),]+\]$/, // column and row templates in fr and rem
   ];
 
   test.each(files)("%s has no off-scale value", (path) => {
@@ -46,6 +46,24 @@ describe("values come from the tokens", () => {
       const measure = /^max-w-\[(\d+)ch\]$/.exec(value);
       if (measure) expect(Number(measure[1])).toBeLessThanOrEqual(65);
     }
+  });
+});
+
+// Seen in the console: a long chat made the whole page scroll. A visually
+// hidden label (`sr-only`) is taken out of the flow, and it is only held inside
+// a scrolling box if that box is positioned. Otherwise it sits where it would
+// have been in the unscrolled list, far below the panel, and stretches the page.
+describe("a scrolling box keeps what is inside it", () => {
+  const scrollers = files.flatMap((path) =>
+    [...readFileSync(path, "utf8").matchAll(/className="([^"]*\boverflow-(?:y-)?(?:auto|scroll)\b[^"]*)"/g)]
+      .map((m) => ({ path, classes: m[1].split(/\s+/) })));
+
+  test("the search finds the scrolling boxes", () => {
+    expect(scrollers.length).toBeGreaterThanOrEqual(5);
+  });
+
+  test.each(scrollers)("$path: a scrolling box is positioned", ({ classes }) => {
+    expect(classes).toContain("relative");
   });
 });
 

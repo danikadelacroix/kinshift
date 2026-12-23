@@ -16,6 +16,7 @@
   --warning: #8a5a00;
   --device: #1a1c16;
   --bubble: #e9eae3;
+  --scrim: #1a1c16;
   color-scheme: light;
 }
 
@@ -34,6 +35,7 @@
     --warning: #ffb340;
     --device: #34372c;
     --bubble: #2e3127;
+    --scrim: #000000;
     color-scheme: dark;
   }
 }
@@ -58,6 +60,7 @@
   --color-warning: var(--warning);
   --color-device: var(--device);
   --color-bubble: var(--bubble);
+  --color-scrim: var(--scrim);
 
   --radius-control: 6px;
   --radius-panel: 10px;
@@ -105,6 +108,8 @@ body {
   color: var(--foreground);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  /* Native checkboxes and radio buttons take the accent, not the browser's blue. */
+  accent-color: var(--accent-text);
 }
 
 h1,
@@ -117,6 +122,16 @@ h3 {
 :focus-visible {
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
+}
+
+/* A row that fills a scrolling panel: a ring outside it would be cut off. On
+   the selected (lime) row the ring is the text colour, so it can be seen. */
+.ring-inside:focus-visible {
+  outline-offset: -2px;
+}
+
+.ring-inside[aria-current="true"]:focus-visible {
+  outline-color: var(--accent-foreground);
 }
 
 @media (prefers-reduced-motion: reduce) {

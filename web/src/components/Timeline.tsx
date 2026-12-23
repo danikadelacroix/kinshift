@@ -30,24 +30,41 @@ export function Timeline({ events }: { events: TimelineEvent[] }) {
           Nothing has happened yet. Press “A caregiver cancels” and each step appears here with its reason.
         </p>
       ) : null}
-      <ol aria-live="polite">
-        {[...shown].reverse().map((event) => {
-          const line = describe(event);
-          return (
-            <li
-              key={event.id}
-              className="grid animate-arrive grid-cols-[4.5rem_1fr] gap-x-3 border-b border-border px-4 py-2 last:border-b-0"
-            >
-              <span className="text-muted tabular-nums">{timeOf(event.at)}</span>
-              <div className="min-w-0">
-                <p className="font-medium">{line.title}</p>
-                {line.reason ? <p className="text-muted">{line.reason}</p> : null}
-                {line.quote ? <p className="wrap-anywhere">“{line.quote}”</p> : null}
-              </div>
-            </li>
-          );
-        })}
-      </ol>
+      <Steps events={shown} live />
     </Panel>
+  );
+}
+
+/** Steps, newest first: when, what, who it is about, why, and what was said. `live` announces
+ *  new ones to a screen reader. `flush` is for a list that sits inside padding
+ *  already. */
+export function Steps({ events, live = false, flush = false }: { events: TimelineEvent[]; live?: boolean; flush?: boolean }) {
+  return (
+    <ol aria-live={live ? "polite" : undefined}>
+      {[...events].reverse().map((event) => {
+        const line = describe(event);
+        return (
+          <li
+            key={event.id}
+            className={`grid animate-arrive grid-cols-[4.5rem_1fr] gap-x-3 border-b border-border py-2 last:border-b-0 ${flush ? "" : "px-4"}`}
+          >
+            <span className="text-muted tabular-nums">{timeOf(event.at)}</span>
+            <div className="min-w-0">
+              <p>
+                <span className="font-medium">{line.title}</span>
+                {line.who ? <span className="text-muted"> {line.who}</span> : null}
+              </p>
+              {line.reason ? <p className="text-muted">{line.reason}</p> : null}
+              {line.quote ? <p className="wrap-anywhere">“{line.quote}”</p> : null}
+              {line.unsent ? (
+                <p className="mt-1 wrap-anywhere text-muted">
+                  <span className="font-medium">Not sent:</span> “{line.unsent}”
+                </p>
+              ) : null}
+            </div>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
