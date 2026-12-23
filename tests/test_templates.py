@@ -9,6 +9,9 @@ from kinshift import templates
 BLANKS = {
     "name": "Jyoti X.", "caregiver": "Jyoti X.", "client": "Mrs Malhotra",
     "area": "Palam Vihar", "when": "22 Dec, 8:00 am", "type": "day",
+    # The front desk's blanks (spec 005).
+    "amount": "₹1,000", "first": "22 Dec, 6:00 pm", "second": "22 Dec, 6:30 pm",
+    "areas": "Sector 14, Palam Vihar",
 }
 EVERY = [(key, language) for key, versions in templates.TEMPLATES.items() for language in versions]
 

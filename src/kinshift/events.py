@@ -60,6 +60,49 @@ async def record(
     ).scalar_one()
 
 
+def as_dict(event: Event) -> dict[str, Any]:
+    """An event as the API sends it."""
+    return {
+        "id": event.id, "type": event.type, "subject_type": event.subject_type,
+        "subject_id": event.subject_id, "reason": event.reason, "data": event.data,
+        "at": event.occurred_at.isoformat(),
+    }
+
+
+async def about(conn: AsyncConnection, tenant_id: UUID, *, shift_id: UUID | None = None,
+                person_id: UUID | None = None, limit: int = 200) -> list[Event]:
+    """The trail of one shift or one person: the latest steps about it, oldest
+    first. A step is "about" a shift if it is the step's subject or is named in
+    its data; about a person likewise, or if it happened in one of their chats."""
+    rows = await conn.execute(
+        text(
+            """
+            SELECT id, type, subject_type, subject_id, reason, data, occurred_at
+            FROM events
+            WHERE tenant_id = :t AND (
+                (CAST(:shift AS text) IS NOT NULL AND (
+                    (subject_type = 'shift' AND subject_id = :shift)
+                    OR data->>'shift_id' = :shift))
+                OR (CAST(:person AS text) IS NOT NULL AND (
+                    (subject_type = 'person' AND subject_id = :person)
+                    OR data->>'person_id' = :person OR data->>'caregiver_id' = :person
+                    OR data->>'conversation_id' IN (
+                        SELECT c.id::text FROM conversations c
+                        WHERE c.person_id = CAST(:person AS uuid)))))
+            ORDER BY id DESC
+            LIMIT :limit
+            """
+        ),
+        {"t": tenant_id, "shift": str(shift_id) if shift_id else None,
+         "person": str(person_id) if person_id else None, "limit": limit},
+    )
+    return [
+        Event(r.id, r.type, r.subject_type, r.subject_id, r.reason, from_json(r.data),
+              r.occurred_at)
+        for r in reversed(rows.all())
+    ]
+
+
 async def list_after(
     conn: AsyncConnection, tenant_id: UUID, after_id: int = 0, limit: int = 200
 ) -> list[Event]:

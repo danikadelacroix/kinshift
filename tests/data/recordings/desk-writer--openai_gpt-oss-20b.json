@@ -1,0 +1,13 @@
+{
+ "model": "openai/gpt-oss-120b",
+ "answers": {
+  "667f9a7985646e5f3e55088e4399038cf8a24466916d8058a1216563d4991054": "Namaste, aapka sandesh dhanyavaad. Din ke 12 ghante ka charge ₹900 roz ka hai. Caregiver kis ilaake mein chahiye? Apna sector ya colony likh dijiye.",
+  "8dce80fcfca6ad2f44464481d2743f84a9b748ecbd9866779770d9c5fd63e8ed": "Namaste, aapke sandesh ke liye dhanyavaad. Caregiver aapko kab chahiye: din mein (12 ghante), raat mein (12 ghante), ya poore 24 ghante?",
+  "3523b1774008583c08872aac78fa7ca19a9f6ea9b47dd55e7965cd2c5269985c": "Maaf kijiye, mujhe samajh nahi aaya. Caregiver kis ilaake mein chahiye? Kripya apna sector ya colony likh dijiye.",
+  "8a80c94429310b2d6701e30e6d796297e970893f7031b774195e17d1874ad581": "Hi, thanks for contacting us. Could you let us know if you need a caregiver in the day (12 hours), at night (12 hours), or for all 24 hours?",
+  "9ed3f421a0264c9fe2b9f20f090a3c1e58cced48f4682bfc4b586704e36436d4": "Namaste, aapka sandesh mil gaya. 24 ghante ka charge ₹1,700 per din hai. Kis tareekh se shuru karna hai?",
+  "55a5def8024491639c7732708bedb8ee698a595afbbf085537a40247469d1c0c": "नमस्ते, लिखने के लिए धन्यवाद। हमें बताइए, केयरगिवर किस समय चाहिए: दिन में (12 घंटे), रात में (12 घंटे), या पूरे 24 घंटे?",
+  "db1c64a0fb7009a5492427a9477dc6ae9306cc203a3a814571e42d86b4138f66": "Apologies, I couldn't understand. Our coordinator will call to finalize details. Which time works for you: 1) 5 Jan, 6:00 pm or 2) 5 Jan, 6:30 pm? Please reply 1 or 2.",
+  "a6ad9c2e4aecee59c223b8f14b084b325118328ab4586172eb0ab00b8fb3f5ca": "Namaste, aapka sandesh mil gaya. Raat ke 12 ghante ka rate ₹1,000 roz ka hai. Kya aapko mahila ya purush caregiver chahiye, ya koi bhi chalega?"
+ }
+}

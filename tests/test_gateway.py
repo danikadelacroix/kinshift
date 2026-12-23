@@ -1,5 +1,6 @@
 """Messages in, replies out: duplicates, follow-ups and takeover."""
 
+import asyncio
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
@@ -77,6 +78,7 @@ async def test_follow_up_messages_are_read_together(db: Database, tenant: UUID) 
         "conversation.read",
         "message.queued",
         "owner.notified",
+        "case.opened",      # spec 004: "the owner is told" now opens a case as well
         "message.sent",
     ]
     async with db.transaction(tenant) as conn:
@@ -105,3 +107,25 @@ async def test_reply_is_cancelled_if_a_person_took_over_the_chat(
 
     assert (await _messages(db, tenant))[-1][:2] == ("out", "cancelled")
     assert (await _event_types(db, tenant))[-1] == "message.cancelled"
+
+
+async def test_two_first_messages_to_someone_at_the_same_moment_share_one_chat(
+    db: Database, tenant: UUID
+) -> None:
+    """Seen in a simulated day with an owner: two decisions each had something
+    to tell a caregiver nobody had written to before, and each tried to open
+    their chat. The second failed and had to be run again."""
+    person = await _caregiver(db, tenant)
+
+    async def tell(body: str) -> None:
+        async with db.transaction(tenant) as conn:
+            await gateway.notify(conn, tenant, person, body, reason="First contact")
+            await asyncio.sleep(0.2)   # still open while the other one starts
+
+    await asyncio.gather(tell("Namaste"), tell("Ek shift khaali hai"))
+
+    async with db.transaction(tenant) as conn:
+        chats = (await conn.execute(text("SELECT count(*) FROM conversations"))).scalar_one()
+        queued = (await conn.execute(
+            text("SELECT count(*) FROM messages WHERE direction = 'out'"))).scalar_one()
+    assert (chats, queued) == (1, 2)

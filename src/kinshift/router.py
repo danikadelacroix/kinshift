@@ -77,7 +77,9 @@ async def open_items(conn: AsyncConnection, tenant_id: UUID, person_id: UUID) ->
         {"p": person_id, "t": tenant_id, "horizon": OWN_SHIFT_HORIZON_HOURS},
     )
     for row in own:
-        waiting = row.status == "scheduled" and row.reminded_at and not row.confirmed_at
+        # 'confirmed' with no confirmation of their own: put there by the owner.
+        waiting = (row.status in ("scheduled", "confirmed") and row.reminded_at
+                   and not row.confirmed_at)
         note = " (reminder not yet answered)" if waiting else ""
         label = (f"your shift{note}: {shift_type(row.starts_at, zone)} shift, "
                  f"{when(row.starts_at, zone)}")

@@ -34,9 +34,11 @@ async def test_check_18_a_replacement_who_cancels_is_replaced_again(agency: Agen
 
     offers = await agency.offers()
     assert offers[first][1] == "cancelled"
-    second = next(p for p, (_, status) in offers.items() if status == "sent")
-    assert second not in agency.spare[:3], "people asked the first time are not asked again"
-    assert agency.meena not in offers, "nor is the caregiver who cancelled in the first place"
+    # Amended by spec 004, section 3.5: someone who never got to answer the
+    # first time is asked again; the two who gave the shift up are not.
+    second = agency.spare[1]
+    assert offers[second][1] == "sent"
+    assert agency.meena not in offers, "the caregiver who cancelled in the first place"
 
     await agency.says(second, YES)
 
@@ -134,6 +136,10 @@ async def test_check_21_already_filled_is_only_said_while_it_is_still_relevant(
     await agency.says(late, YES)
     assert "bhar gayi" in (await agency.sent_to(late))[-1]
 
+    # A day passes, with its timers going off in order as they would on a real
+    # day: the replacement never arrives, a second search asks `late` again
+    # (spec 004, section 3.5), nobody answers and it ends.
+    await agency.worker().run_until_idle(advance_clock=True)
     await agency.advance(24 * 3600)
     await agency.says(late, "meri salary kab aayegi")
     assert "Coordinator" in (await agency.sent_to(late))[-1]

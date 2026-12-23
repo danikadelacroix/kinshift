@@ -37,6 +37,7 @@ class Candidate:
     worked_with_client: bool
     busy: bool  # has another shift overlapping this one
     already_involved: bool  # cancelled this shift, or was already asked about it
+    chat_held: bool = False  # the owner has taken over their chat
     # Decides the order between people with the same score. Database ids are
     # random, so something stable (the phone number) keeps a run repeatable.
     tie_break: str = ""
@@ -55,6 +56,8 @@ def excluded(need: Need, candidate: Candidate) -> str | None:
         return "already asked, or cancelled this shift"
     if candidate.busy:
         return "working another shift then"
+    if candidate.chat_held:
+        return "the owner is talking to them"
     if need.caregiver_gender != "any" and candidate.gender != need.caregiver_gender:
         return f"client asked for a {need.caregiver_gender} caregiver"
     if need.shift_type not in candidate.shift_types:

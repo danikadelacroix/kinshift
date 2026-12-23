@@ -10,6 +10,23 @@ would pick up the simulator's jobs mid-run.
 
 The result is written to docs/results/simulation.md. A run that breaks any rule
 from spec 002, section 3.5 is listed with its seed, so it can be replayed.
+Anything in that file from the heading "## Earlier runs" down is written by
+hand and is kept: it records older figures and what changed since.
+
+    uv run python scripts/run_simulation.py --runs 300 --owner
+
+adds a simulated owner who acts on some of the cases (spec 004, section 3.7),
+with three workers so the owner and the caregivers really do act at the same
+moment. That run is a test of the rules, not a measure of the agent, so it is
+printed and not written to the results file: the published figures stay
+agent-only.
+
+    uv run python scripts/run_simulation.py --runs 300 --front-desk
+
+adds twelve simulated families to each agency, who write in to the front desk
+(spec 005, section 3.9), with three workers. It writes
+docs/results/front-desk.md and leaves simulation.md alone, so the shift figures
+stay comparable. Add --owner to have a simulated owner act as well.
 """
 
 import argparse
@@ -24,20 +41,101 @@ from kinshift.db import Database
 from kinshift.simulator import Outcome, run_scenario
 
 RESULTS = Path(__file__).resolve().parent.parent / "docs" / "results" / "simulation.md"
+FRONT_DESK = RESULTS.with_name("front-desk.md")
+EARLIER = "## Earlier runs"
+FAMILIES = 12
 
 
-async def main(runs: int, first_seed: int, parallel: int) -> None:
+def earlier_runs() -> list[str]:
+    """The hand-written part of the results file, which a new run must not lose."""
+    if not RESULTS.exists():
+        return []
+    written = RESULTS.read_text()
+    at = written.find(EARLIER)
+    return written[at:].rstrip().splitlines() if at >= 0 else []
+
+
+def front_desk_report(outcomes: list[Outcome], runs: int, first_seed: int, seconds: float,
+                      owner: bool) -> list[str]:
+    """What the simulated families' enquiries came to (spec 005, section 3.9)."""
+    broken = [o for o in outcomes if o.violations]
+    total = lambda name: sum(getattr(o, name) for o in outcomes)  # noqa: E731
+    could, booked = total("could_book"), total("booked_as_meant")
+    ended: dict[str, int] = {}
+    for outcome in outcomes:
+        for how, count in outcome.enquiries_ended.items():
+            ended[how] = ended.get(how, 0) + count
+    families = sum(ended.values())
+    lines = [
+        "# Front desk: simulation results",
+        "",
+        f"Run on {date.today():%d %b %Y}: {runs} simulated agencies (seeds {first_seed} to "
+        f"{first_seed + runs - 1}), each with {FAMILIES} simulated families writing in"
+        + (" and a simulated owner acting on cases" if owner else "")
+        + f", three workers, in {seconds:.0f} seconds.",
+        "",
+        "Everything here is simulated. The families are made up and their habits are drawn",
+        "from a seed. Each simulated message carries what it means, so no reader, keyword or",
+        "model, read anything: these numbers measure the steps the front desk takes, not how",
+        "well it reads. Reading is measured separately, on written messages (spec 006).",
+        "",
+        "| Measure | Result |",
+        "|---|---|",
+        f"| Runs that broke a rule (I1 to I6, I8 to I15) | {len(broken)} of {runs} |",
+        f"| Families who wrote in | {families} |",
+        f"| Enquiries opened | {total('enquiries')} |",
+        f"| Prices told, every one checked against the rate card | {total('prices_told')} |",
+        f"| Enquiries offered callback times more than once | {total('times_offered_again')} |",
+        "| Families who want something the agency serves, answer every question and raise "
+        f"nothing | {could} |",
+        "| ... and of those, ended with a callback booked and exactly the details they gave | "
+        f"{booked} ({booked / could:.1%}) |" if could else "| ... booked | n/a |",
+        "",
+        "The product plan's target for the last line is 95%.",
+        "",
+        "How each family's enquiry stood at the end of the run:",
+        "",
+        "| Ended as | Families |",
+        "|---|---|",
+    ]
+    names = {"booked": "Callback booked", "not served": "Closed: the area is not served",
+             "collecting": "Still collecting details (the family stopped answering)",
+             "choosing": "Offered times, none picked (the family stopped answering)"}
+    for how, count in sorted(ended.items(), key=lambda item: (-item[1], item[0])):
+        lines.append(f"| {names.get(how, 'Handed to the owner: ' + how)} | {count} |")
+    lines.append("")
+    if broken:
+        lines += ["## Runs that broke a rule", ""]
+        lines += [f"- seed {o.seed}: {'; '.join(o.violations)}" for o in broken[:50]]
+        lines.append("")
+    return lines
+
+
+async def main(runs: int, first_seed: int, parallel: int, owner: bool = False,
+               front_desk: bool = False) -> None:
     db = Database(Settings().database_url)
     gate = asyncio.Semaphore(parallel)
     started = time.perf_counter()
 
     async def one(seed: int) -> Outcome:
         async with gate:
-            return await run_scenario(db, seed)
+            return await run_scenario(db, seed, owner=owner,
+                                      workers=3 if owner or front_desk else 1,
+                                      families=FAMILIES if front_desk else 0)
 
     outcomes = await asyncio.gather(*(one(first_seed + n) for n in range(runs)))
     await db.dispose()
     seconds = time.perf_counter() - started
+
+    if front_desk:
+        lines = front_desk_report(outcomes, runs, first_seed, seconds, owner)
+        print("\n".join(lines))
+        if owner:
+            print("Not written to the results file: the published figures are agent-only.")
+        else:
+            FRONT_DESK.parent.mkdir(parents=True, exist_ok=True)
+            FRONT_DESK.write_text("\n".join(lines))
+        return
 
     broken = [o for o in outcomes if o.violations]
     total = lambda name: sum(getattr(o, name) for o in outcomes)  # noqa: E731
@@ -73,7 +171,7 @@ async def main(runs: int, first_seed: int, parallel: int) -> None:
         f"| Runs that broke a rule (spec 002, section 3.5) | {len(broken)} of {runs} |",
         f"| Shifts that needed cover | {needed} |",
         f"| ... that ended with a caregiver | {covered} ({share(covered, needed)}) |",
-        f"| ... where someone askable would have said yes | {fillable} |",
+        f"| ... where, in the last search, someone askable would have said yes | {fillable} |",
         f"| ... and of those, how many were covered | {covered_fillable} "
         f"({share(covered_fillable, fillable)}) |",
         f"| Time from search start to confirmation, median | "
@@ -88,6 +186,19 @@ async def main(runs: int, first_seed: int, parallel: int) -> None:
     if broken:
         lines += ["## Runs that broke a rule", ""]
         lines += [f"- seed {o.seed}: {'; '.join(o.violations)}" for o in broken[:50]]
+        lines.append("")
+    if owner:
+        print(f"With a simulated owner: {runs} agencies (seeds {first_seed} to "
+              f"{first_seed + runs - 1}) in {seconds:.0f} seconds.")
+        print(f"Runs that broke a rule: {len(broken)} of {runs}.")
+        print(f"Cases opened: {total('cases_opened')}. Owner actions: {total('owner_actions')}. "
+              f"Refused as out of date or not allowed: {total('owner_refused')}.")
+        print(f"Shifts that needed cover: {needed}; ended with a caregiver: {covered} "
+              f"({share(covered, needed)}).")
+        print("\n".join(f"- seed {o.seed}: {'; '.join(o.violations)}" for o in broken[:50]))
+        print("Not written to the results file: the published figures are agent-only.")
+        return
+    lines += earlier_runs()
     RESULTS.parent.mkdir(parents=True, exist_ok=True)
     RESULTS.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
@@ -98,5 +209,9 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=300)
     parser.add_argument("--first-seed", type=int, default=1000)
     parser.add_argument("--parallel", type=int, default=6)
+    parser.add_argument("--owner", action="store_true",
+                        help="add a simulated owner; prints, and leaves the results file alone")
+    parser.add_argument("--front-desk", action="store_true",
+                        help="add simulated families; writes docs/results/front-desk.md")
     args = parser.parse_args()
-    asyncio.run(main(args.runs, args.first_seed, args.parallel))
+    asyncio.run(main(args.runs, args.first_seed, args.parallel, args.owner, args.front_desk))

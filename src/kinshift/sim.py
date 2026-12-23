@@ -48,6 +48,9 @@ ONE_TAP = {"hinglish": ("Haan", "Nahi ho payega"), "english": ("Yes", "No, sorry
 CONFIRM_AFTER_REMINDER_SECONDS = 10 * 60
 ARRIVE_BEFORE_START_SECONDS = 5 * 60
 VISITOR_HEAD_START_SECONDS = 30 * 60
+# In the console's demo people answer within three sandbox minutes, so a
+# visitor sees the first case a few real seconds after pressing the button.
+HARD_CASE_REPLY_SECONDS = 3 * 60
 
 
 def roll(seed: int, *parts: object) -> float:
@@ -140,6 +143,19 @@ async def on_offer_sent(conn: AsyncConnection, tenant_id: UUID, offer_id: UUID) 
     ).one()
     who = await person_key(conn, row.caregiver_id)
     delay = persona(settings, who).reply_delay
+    if str(row.shift_id) in settings.get("hard_shifts", ()):
+        # The console's demo (spec 004, 3.10): the first person asked says "yes,
+        # but", and everyone after them says no. It is still only a message.
+        asked = (
+            await conn.execute(text("SELECT count(*) FROM offers WHERE shift_id = :s"),
+                               {"s": row.shift_id})
+        ).scalar_one()
+        await jobs.enqueue(
+            conn, tenant_id, "sim_reply",
+            {"offer_id": str(offer_id), "say": "conditional" if asked == 1 else "decline"},
+            delay_seconds=min(delay, HARD_CASE_REPLY_SECONDS),
+        )
+        return
     if settings.get("visitor_shift") == str(row.shift_id):
         # The landing page's demo: a visitor answers this shift's first offer
         # themselves, and gets a head start on everyone else (spec 003, 3.3.7).
@@ -234,8 +250,9 @@ async def sim_reply(conn: AsyncConnection, job: Job) -> None:
     if row is None:
         return
     settings = await tenants.settings(conn, job.tenant_id)
-    intent = answer_to_offer(settings, await person_key(conn, row.caregiver_id),
-                             await shift_key(conn, row.shift_id))
+    # The hard-case demo fixes the answer; otherwise it is this person's habit.
+    intent = job.payload.get("say") or answer_to_offer(
+        settings, await person_key(conn, row.caregiver_id), await shift_key(conn, row.shift_id))
     if intent is not None:
         await _say(conn, job.tenant_id, settings, row.caregiver_id, intent, row.shift_id,
                    f"offer-{offer_id}")

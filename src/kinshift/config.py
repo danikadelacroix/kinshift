@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     sandbox_clock_scale: float = 60.0
     sandbox_ttl_seconds: int = 2 * 60 * 60
     sandbox_max_inbound_messages: int = 300
+    # In a sandbox the visitor is the owner (spec 004, rule 13).
+    sandbox_max_owner_actions: int = 200
+    sandbox_max_owner_messages: int = 100
 
     # Real seconds to wait for follow-up messages before reading a chat.
     debounce_seconds: float = 3.0
@@ -25,12 +28,22 @@ class Settings(BaseSettings):
     # A job whose worker died is handed to another worker after this long.
     job_visibility_seconds: float = 60.0
 
-    # The reader's model. Works with OpenAI, or any provider that copies its API
-    # (for Groq, set llm_base_url to https://api.groq.com/openai/v1).
-    # With no key, the sandbox falls back to keyword matching.
+    # The model that reads messages and words the front desk's replies. Works
+    # with OpenAI, or any provider that copies its API (set llm_base_url to
+    # that provider's address). With no key, keywords read and the fixed
+    # sentences are sent.
     llm_api_key: str = ""
     llm_model: str = ""
     llm_base_url: str = ""
+    # A different model for wording replies; empty means the reader's model.
+    llm_writer_model: str = ""
+    # A reply waits this many real seconds for its draft, then the fixed
+    # sentence goes (spec 006, rule 30).
+    llm_writer_timeout_seconds: float = 8.0
+    # The most model calls the whole site may make in one real day. It is
+    # counted in memory, so it starts again when the app restarts: the limit
+    # set at the provider is the real ceiling on money.
+    llm_daily_call_cap: int = 1000
 
     # The built web app (web/out). Empty means the API serves no pages.
     web_dir: str = ""

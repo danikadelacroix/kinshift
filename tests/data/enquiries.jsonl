@@ -1,0 +1,61 @@
+{"said": ["Papa ke liye raat ka attendant chahiye, Sector 21 mein, kal se"], "expect": {"hours": "night", "area": "Sector 21", "start": "2026-01-06", "who": "father", "language": "hinglish"}}
+{"said": ["Namaste, mummy ke liye din mein caregiver chahiye"], "expect": {"who": "mother", "hours": "day", "language": "hinglish"}}
+{"said": ["Hello"], "expect": {}}
+{"said": ["Raat mein"], "asked": "hours", "expect": {"hours": "night", "language": "hinglish"}}
+{"said": ["24 ghante chahiye"], "asked": "hours", "expect": {"hours": "full", "language": "hinglish"}}
+{"said": ["Palam Vihar"], "asked": "area", "expect": {"area": "Palam Vihar"}}
+{"said": ["Hum Sector 45 mein rehte hain"], "asked": "area", "expect": {"area": "Sector 45", "language": "hinglish"}}
+{"said": ["Noida mein"], "asked": "area", "expect": {"area": "elsewhere"}}
+{"said": ["parso se shuru karna hai"], "asked": "start", "expect": {"start": "2026-01-07", "language": "hinglish"}}
+{"said": ["12 January se"], "asked": "start", "expect": {"start": "2026-01-12"}}
+{"said": ["15 tareekh se"], "asked": "start", "expect": {"start": "2026-01-15", "language": "hinglish"}}
+{"said": ["Mere papa ke liye"], "asked": "who", "expect": {"who": "father", "language": "hinglish"}}
+{"said": ["dadi ke liye"], "asked": "who", "expect": {"who": "other", "language": "hinglish"}}
+{"said": ["Wife ke liye, unka operation hua hai"], "asked": "who", "expect": {"who": "spouse", "language": "hinglish"}}
+{"said": ["Mere liye hi chahiye"], "asked": "who", "expect": {"who": "self", "language": "hinglish"}}
+{"said": ["Mahila caregiver ho to achha"], "asked": "preference", "expect": {"preference": "female", "language": "hinglish"}}
+{"said": ["koi bhi chalega"], "asked": "preference", "expect": {"preference": "any", "language": "hinglish"}}
+{"said": ["Pehla wala theek hai"], "offered": true, "expect": {"time": 1, "language": "hinglish"}}
+{"said": ["dusra time"], "offered": true, "expect": {"time": 2, "language": "hinglish"}}
+{"said": ["6:30 baje call kar lena"], "offered": true, "expect": {"time": 2, "language": "hinglish"}}
+{"said": ["Mummy ko din mein dekhne ke liye koi chahiye, DLF Phase 2, 20 Jan se, lady ho to behtar"], "expect": {"who": "mother", "hours": "day", "area": "DLF Phase 2", "start": "2026-01-20", "preference": "female", "language": "hinglish"}}
+{"said": ["Kaunsi dawai deni chahiye bukhar mein?"], "expect": {"flags": ["medical"], "language": "hinglish"}}
+{"said": ["Rate bahut zyada hai, thoda kam kar dijiye"], "asked": "area", "expect": {"flags": ["price"], "language": "hinglish"}}
+{"said": ["Mujhe shikayat karni hai, kal koi nahi aaya"], "expect": {"flags": ["complaint"], "language": "hinglish"}}
+{"said": ["Beti ke liye, din ka", "Sohna Road pe rehte hain"], "expect": {"who": "child", "hours": "day", "area": "Sohna Road", "language": "hinglish"}}
+{"said": ["rat ko chahiye bhai, sector 56"], "expect": {"hours": "night", "area": "Sector 56", "language": "hinglish"}}
+{"said": ["Office jaata hoon to subah 8 se shaam 8 tak koi chahiye papa ke paas"], "expect": {"hours": "day", "who": "father", "language": "hinglish"}}
+{"said": ["Sasur ji ke liye poore 24 ghante ka chahiye, Sector 82, aaj se hi"], "expect": {"who": "other", "hours": "full", "area": "Sector 82", "start": "2026-01-05", "language": "hinglish"}}
+{"said": ["sirf raat ke 12 ghante, din mein hum khud hain"], "asked": "hours", "expect": {"hours": "night", "language": "hinglish"}}
+{"said": ["Sector 14. Aur haan, raat nahi, din mein chahiye"], "asked": "area", "have": {"hours": "night"}, "expect": {"area": "Sector 14", "hours": "day", "language": "hinglish"}}
+{"said": ["Hi, I need a night caregiver for my father in Sector 45 starting tomorrow"], "expect": {"hours": "night", "who": "father", "area": "Sector 45", "start": "2026-01-06", "language": "english"}}
+{"said": ["We need someone for my mother during the day"], "expect": {"hours": "day", "who": "mother", "language": "english"}}
+{"said": ["We live in Sector 45"], "asked": "area", "expect": {"area": "Sector 45", "language": "english"}}
+{"said": ["Round the clock please"], "asked": "hours", "expect": {"hours": "full", "language": "english"}}
+{"said": ["Live-in would be best"], "asked": "hours", "expect": {"hours": "full", "language": "english"}}
+{"said": ["From next Monday"], "asked": "start", "expect": {"start": "2026-01-12", "language": "english"}}
+{"said": ["1st February"], "asked": "start", "expect": {"start": "2026-02-01"}}
+{"said": ["It's for my husband"], "asked": "who", "expect": {"who": "spouse", "language": "english"}}
+{"said": ["For my grandmother"], "asked": "who", "expect": {"who": "other", "language": "english"}}
+{"said": ["For myself, I had knee surgery"], "asked": "who", "expect": {"who": "self", "language": "english"}}
+{"said": ["No preference"], "asked": "preference", "expect": {"preference": "any", "language": "english"}}
+{"said": ["The second one works"], "offered": true, "expect": {"time": 2, "language": "english"}}
+{"said": ["6 pm is fine"], "offered": true, "expect": {"time": 1, "language": "english"}}
+{"said": ["Which medicine should we give for his fever?"], "expect": {"flags": ["medical"], "language": "english"}}
+{"said": ["That is too expensive, can you give a discount?"], "asked": "area", "expect": {"flags": ["price"], "language": "english"}}
+{"said": ["I want to complain about the caregiver you sent last week"], "expect": {"flags": ["complaint"], "language": "english"}}
+{"said": ["My son needs a daytime carer in Gurgaon Sector 14 from 10 Jan, male preferred"], "expect": {"who": "child", "hours": "day", "area": "Sector 14", "start": "2026-01-10", "preference": "male", "language": "english"}}
+{"said": ["Dwarka, Delhi"], "asked": "area", "expect": {"area": "elsewhere"}}
+{"said": ["Need help for dad, nights only, Palam Vihar, from Sunday"], "expect": {"who": "father", "hours": "night", "area": "Palam Vihar", "start": "2026-01-11", "language": "english"}}
+{"said": ["पापा के लिए रात में केयरगिवर चाहिए, सेक्टर 21 में, कल से"], "expect": {"hours": "night", "who": "father", "area": "Sector 21", "start": "2026-01-06", "language": "hindi"}}
+{"said": ["माँ के लिए दिन में कोई चाहिए"], "expect": {"who": "mother", "hours": "day", "language": "hindi"}}
+{"said": ["पूरे 24 घंटे"], "asked": "hours", "expect": {"hours": "full", "language": "hindi"}}
+{"said": ["नोएडा में"], "asked": "area", "expect": {"area": "elsewhere", "language": "hindi"}}
+{"said": ["परसों से"], "asked": "start", "expect": {"start": "2026-01-07", "language": "hindi"}}
+{"said": ["10 जनवरी से"], "asked": "start", "expect": {"start": "2026-01-10", "language": "hindi"}}
+{"said": ["पत्नी के लिए"], "asked": "who", "expect": {"who": "spouse", "language": "hindi"}}
+{"said": ["महिला हो तो अच्छा"], "asked": "preference", "expect": {"preference": "female", "language": "hindi"}}
+{"said": ["पहला वाला"], "offered": true, "expect": {"time": 1, "language": "hindi"}}
+{"said": ["कौन सी दवा देनी चाहिए?"], "expect": {"flags": ["medical"], "language": "hindi"}}
+{"said": ["रेट थोड़ा कम कर दीजिए"], "asked": "area", "expect": {"flags": ["price"], "language": "hindi"}}
+{"said": ["मुझे शिकायत करनी है"], "expect": {"flags": ["complaint"], "language": "hindi"}}

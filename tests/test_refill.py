@@ -10,9 +10,11 @@ from uuid import UUID
 import pytest
 from sqlalchemy import text
 
-from kinshift import shift_monitor, tenants
+from kinshift import shift_monitor, simulator, tenants
 from kinshift.db import Database
+from kinshift.llm import ScriptedReader
 from tests.agency import BUT, CANCEL, GARBAGE, HUH, NO, YES, Agency, build_agency
+from tests.desk import TooMany
 
 START = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)  # 5:30 pm in India: not quiet hours
 
@@ -268,6 +270,27 @@ async def test_check_13_past_the_model_limit_no_call_is_made(db: Database, tenan
     assert len(notified) == 1 and "limit" in notified[0].reason
 
 
+async def test_a_provider_at_its_limit_is_handled_like_our_own_limit_for_a_caregiver(
+    db: Database, tenant: UUID,
+) -> None:
+    """Spec 006, section 7: a refusal for rate is a limit, not a failure. The
+    reply is not tried again for half a minute and then called unreadable."""
+    def refuses(messages: list[str], items: list[str]) -> str:
+        raise TooMany()
+
+    agency = await build_agency(db, tenant, START)
+    await cancelled(agency)
+    agency.reader = ScriptedReader(refuses)
+
+    await agency.says(agency.spare[0], YES)
+
+    assert len(agency.reader.calls) == 1, "asked once, not again"
+    assert (await agency.shift_row()).status == "searching", "nothing was decided"
+    notified = await agency.events("owner.notified")
+    assert len(notified) == 1 and "limit" in notified[0].reason
+    assert await agency.events("job.failed") == []
+
+
 async def test_check_14_every_step_has_a_reason_and_other_tenants_see_nothing(
     db: Database, agency: Agency
 ) -> None:
@@ -332,6 +355,48 @@ async def test_found_by_the_simulator_two_offers_at_the_same_hour_can_be_told_ap
 
     offers = [m for m in await agency.sent_to(agency.spare[0]) if "khaali hai" in m]
     assert len(offers) == 2 and offers[0] != offers[1]
+
+
+async def test_found_by_the_simulator_two_shifts_closing_at_once_tell_a_caregiver_once(
+    agency: Agency,
+) -> None:
+    """Two shifts that start at the same hour were closed in the same moment by
+    two workers. Each told the same caregiver "that shift no longer needs
+    cover", in the same words. Neither could see the other's message, because
+    neither had been saved yet, so the check made while deciding let both through.
+
+    The second decision here starts and finishes while the first is still open."""
+    async with agency.db.transaction(agency.tenant) as conn:
+        other_client = (await conn.execute(text(
+            "INSERT INTO clients (tenant_id, name, pincode, prefs) VALUES "
+            "(:t, 'Mrs Gupta', '122016', "
+            "'{\"caregiver_gender\": \"any\", \"area\": \"Sector 21\"}')"
+            " RETURNING id"), {"t": agency.tenant})).scalar_one()
+        other_shift = (await conn.execute(text(
+            "INSERT INTO shifts (tenant_id, client_id, starts_at, ends_at, status) "
+            "SELECT tenant_id, :c, starts_at, ends_at, 'open' FROM shifts WHERE id = :s "
+            "RETURNING id"), {"c": other_client, "s": agency.shift})).scalar_one()
+        await shift_monitor.start_search(conn, agency.tenant, other_shift)
+    await cancelled(agency)
+    asked = agency.spare[0]
+    assert (await agency.offers())[asked][1] == "sent"
+    assert (await agency.offers(other_shift))[asked][1] == "sent"
+
+    async with agency.db.transaction(agency.tenant) as first:
+        await shift_monitor.escalate(first, agency.tenant, agency.shift, "Nobody is left to ask")
+        async with agency.db.transaction(agency.tenant) as second:
+            await shift_monitor.escalate(second, agency.tenant, other_shift,
+                                         "Nobody is left to ask")
+    await agency.worker().run_until_idle()
+
+    told = await agency.all(
+        "SELECT m.status FROM messages m JOIN conversations c ON c.id = m.conversation_id "
+        "WHERE c.person_id = :p AND m.direction = 'out' AND m.body LIKE '%zaroorat nahi%' "
+        "ORDER BY m.id", p=asked)
+    assert [m.status for m in told].count("sent") == 1, "the same words reached her once"
+    async with agency.db.transaction(agency.tenant) as conn:
+        broken = await simulator.check(conn, agency.tenant)
+    assert not [rule for rule in broken if rule.startswith("I8")]
 
 
 async def test_found_by_the_simulator_the_holding_reply_is_not_repeated_within_a_minute(

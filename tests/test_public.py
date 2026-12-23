@@ -84,6 +84,24 @@ async def test_the_built_site_is_served_beside_the_api(db: Database, tmp_path: P
         assert (await client.get("/..%2Fpyproject.toml")).status_code == 404
 
 
+async def test_seen_while_building_a_page_is_checked_each_visit_and_its_files_are_kept(
+    db: Database, tmp_path: Path
+) -> None:
+    """A page names its script files, and a build renames them. A browser that
+    kept yesterday's page would ask for files that are gone. So a page is always
+    checked against the server, and the renamed files may be kept for good."""
+    (tmp_path / "index.html").write_text("<h1>landing</h1>")
+    (tmp_path / "404.html").write_text("<h1>not here</h1>")
+    (tmp_path / "_next" / "static").mkdir(parents=True)
+    (tmp_path / "_next" / "static" / "app.js").write_text("console.log(1)")
+
+    async with _client(db, web_dir=str(tmp_path)) as client:
+        assert (await client.get("/")).headers["cache-control"] == "no-cache"
+        assert (await client.get("/no/such/page")).headers["cache-control"] == "no-cache"
+        kept = (await client.get("/_next/static/app.js")).headers["cache-control"]
+        assert "immutable" in kept and "max-age=31536000" in kept
+
+
 # --- check 17 -----------------------------------------------------------------
 
 

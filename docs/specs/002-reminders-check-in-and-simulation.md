@@ -90,6 +90,7 @@ A scenario is one made-up agency on a hand-set clock, run from start to finish.
 - **Fillable.** Because each persona's willingness is fixed by the seed, the
   simulator knows in advance whether anyone suitable would have said yes in time.
   A shift that was fillable but ended escalated is the agent's miss.
+  (Narrowed by spec 004, section 3.6: only the shift's last search counts.)
 
 ### 3.5 Rules checked after every scenario
 
@@ -149,3 +150,4 @@ finding became a failing test, then a fix.
 | I8 | A caregiver whose offer was withdrawn, and who then said yes, was told "filled" twice within seconds. | "Filled" and "no longer needed" name the shift, and are not repeated to the same person within a minute. |
 | I8 | Two shifts starting at the same hour in the same area produced two identical offer messages to one caregiver (3 of 300 runs). | An offer names the client as well as the time and area, so separate offers read differently. |
 | I8 | Two messages a few seconds apart each got the same holding reply, "the coordinator will get back to you" (1 of 2,000 runs). | The holding reply is not repeated to the same person within a minute. The owner is still told about both messages. |
+| The clock (the suite, run at 7:26 pm on 23 Dec 2026) | The demo's "a caregiver cancels" message was left to a reader, and a reader takes "Aaj nahi aa paungi" to be about that caregiver's first shift. From seven to eight, morning and evening, the next shift more than an hour away belongs to someone who is on a shift now. The shift under way cannot be cancelled, so the button, the landing page's demo and the console's hard case did nothing but call the owner. Eleven tests through a sandbox failed in that hour and passed in every other. | The demo's message carries what it means, like every simulated message: a cancellation of the shift the button names. No reader is asked, so it also costs no model call. The test puts the caregiver on a shift first, so it fails at any hour without the fix. |

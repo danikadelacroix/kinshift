@@ -15,6 +15,23 @@
         "8765"
       ],
       "port": 8765
+    },
+    {
+      "name": "kinshift-review",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "KINSHIFT_WEB_DIR=web/out",
+        "KINSHIFT_SANDBOX_PER_ADDRESS=1000",
+        "uv",
+        "run",
+        "uvicorn",
+        "--app-dir",
+        "scripts",
+        "review_app:app",
+        "--port",
+        "8767"
+      ],
+      "port": 8767
     }
   ]
 }

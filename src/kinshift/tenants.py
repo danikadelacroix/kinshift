@@ -73,6 +73,22 @@ async def settings(conn: AsyncConnection, tenant_id: UUID) -> dict[str, Any]:
     return from_json(value)
 
 
+async def take_model_call(conn: AsyncConnection, tenant_id: UUID) -> bool:
+    """Count one model call against the tenant's limit. False if the limit is spent."""
+    cap = (await settings(conn, tenant_id)).get("model_call_cap")
+    taken = (
+        await conn.execute(
+            text(
+                "UPDATE tenants SET model_calls = model_calls + 1 WHERE id = :t "
+                "AND (CAST(:cap AS integer) IS NULL OR model_calls < CAST(:cap AS integer)) "
+                "RETURNING model_calls"
+            ),
+            {"t": tenant_id, "cap": cap},
+        )
+    ).first()
+    return taken is not None
+
+
 async def delete(conn: AsyncConnection, tenant_id: UUID) -> None:
     """Remove a tenant and, through cascades, everything it owns."""
     await conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tenant_id})

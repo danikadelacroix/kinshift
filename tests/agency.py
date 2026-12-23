@@ -8,13 +8,15 @@ spare[0] is always asked first.
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
-from kinshift import clock, gateway, handlers, shift_monitor
-from kinshift.db import Database, to_json
-from kinshift.llm import ScriptedReader
+from kinshift import clock, gateway, handlers, shift_monitor, spend
+from kinshift.db import Database, from_json, to_json
+from kinshift.llm import ScriptedDeskReader, ScriptedReader
 from kinshift.worker import Worker
 
 CANCEL = "Aaj raat nahi aa paungi"
@@ -68,9 +70,18 @@ class Agency:
     shift: UUID
     spare: list[UUID]
     reader: ScriptedReader = field(default_factory=lambda: ScriptedReader(_answer))
+    # Stands in for the model that reads a family's enquiry (tests/desk.py).
+    desk: ScriptedDeskReader = field(default_factory=lambda: ScriptedDeskReader("{}"))
+
+    # Stands in for the model that words the front desk's replies; None: fixed sentences.
+    writer: Any = None
+    writer_timeout: float = 8.0
+    budget: spend.Budget = field(default_factory=spend.Budget)
 
     def worker(self) -> Worker:
-        plain, staged, on_failure = handlers.build(self.reader)
+        plain, staged, on_failure = handlers.build(
+            self.reader, self.desk, self.writer, budget=self.budget,
+            writer_timeout=self.writer_timeout)
         return Worker(self.db, plain, staged=staged, on_failure=on_failure,
                       only_tenant=self.tenant)
 
@@ -116,7 +127,9 @@ class Agency:
 
     async def offers(self, shift: UUID | None = None) -> dict[UUID, tuple[int, str]]:
         rows = await self.all(
-            "SELECT caregiver_id, wave, status FROM offers WHERE shift_id = :s",
+            # Oldest first, so someone asked twice shows their latest offer.
+            "SELECT caregiver_id, wave, status FROM offers WHERE shift_id = :s "
+            "ORDER BY created_at, id",
             s=shift or self.shift)
         return {r.caregiver_id: (r.wave, r.status) for r in rows}
 
@@ -129,6 +142,24 @@ class Agency:
     async def events(self, type: str | None = None) -> list:
         rows = await self.all("SELECT type, reason, data FROM events ORDER BY id")
         return [r for r in rows if type is None or r.type == type]
+
+    async def cases(self, status: str = "open", kind: str | None = None) -> list:
+        """The owner's cases, oldest first, with their notes decoded."""
+        rows = await self.all(
+            "SELECT id, kind, status, shift_id, offer_id, person_id, reason, notes, outcome "
+            "FROM cases WHERE status = :status ORDER BY seq", status=status)
+        return [SimpleNamespace(**{**row._mapping, "notes": from_json(row.notes)})
+                for row in rows if kind is None or row.kind == kind]
+
+    async def act(self, action, *args):
+        """One owner action in its own transaction, as the API runs it."""
+        async with self.db.transaction(self.tenant) as conn:
+            return await action(conn, self.tenant, *args)
+
+    async def held(self, person: UUID) -> bool:
+        return bool((await self.one(
+            "SELECT COALESCE(bool_or(human_control), false) AS held FROM conversations "
+            "WHERE person_id = :p", p=person)).held)
 
     async def add_shift(self, starts_at: datetime, caregiver: UUID | None) -> UUID:
         async with self.db.transaction(self.tenant) as conn:

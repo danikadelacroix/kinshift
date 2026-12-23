@@ -1,14 +1,14 @@
-"""The HTTP API: sandboxes, chat, the shift board, the timeline, the demo
-buttons, and (when it has been built) the web app's pages."""
+"""The HTTP API: sandboxes, chat, the shift board, the timeline, the owner's
+console, the demo buttons, and (when it has been built) the web app's pages."""
 
 import asyncio
 import json
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -16,13 +16,27 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from kinshift import events, gateway, handlers, sandbox, shift_monitor, tenants
+from kinshift import (
+    console,
+    enquiries,
+    events,
+    gateway,
+    handlers,
+    owner,
+    sandbox,
+    shift_monitor,
+    sim_families,
+    spend,
+    tenants,
+)
 from kinshift.config import Settings
 from kinshift.db import Database, from_json
-from kinshift.llm import Reader, reader_from_settings
+from kinshift.drafts import Writer, writer_from_settings
+from kinshift.llm import DeskReader, Reader, desk_reader_from_settings, reader_from_settings
 from kinshift.worker import Worker
 
 COOKIE = "kinshift_sandbox"
+KEEP_FOR_GOOD = "public, max-age=31536000, immutable"
 
 
 class NewMessage(BaseModel):
@@ -32,19 +46,42 @@ class NewMessage(BaseModel):
     client_message_id: str = Field(min_length=8, max_length=64)
 
 
+class OwnerMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=owner.MESSAGE_MAX)
+    # Made up by the console, so a retried request is not sent twice.
+    client_message_id: str = Field(min_length=8, max_length=64)
+
+
+class Assignment(BaseModel):
+    caregiver_id: UUID
+
+
 def create_app(
-    db: Database | None = None, settings: Settings | None = None, reader: Reader | None = None
+    db: Database | None = None, settings: Settings | None = None, reader: Reader | None = None,
+    desk: DeskReader | None = None, writer: Writer | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     db = db or Database(settings.database_url)
     reader = reader or reader_from_settings(settings)
+    desk = desk or desk_reader_from_settings(settings)
+    writer = writer or writer_from_settings(settings)
+    # One count of the day's model calls for the whole process, shared by the
+    # reader and the writer (spec 006, section 3.5).
+    budget = spend.Budget(daily_cap=settings.llm_daily_call_cap)
+    # What the pages are told, and all they are told: no provider, no model.
+    reading = {"reader": "model" if reader.uses_model or desk.uses_model else "keywords",
+               "writer": "model" if writer is not None else "fixed"}
+    # What each background job does, with this app's readers, writer and caps.
+    # Built once and kept on the app, so a worker anywhere runs the same jobs.
+    built = handlers.build(reader, desk, writer, budget=budget,
+                           writer_timeout=settings.llm_writer_timeout_seconds)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
         task = None
         if settings.inline_worker:
-            plain, staged, on_failure = handlers.build(reader)
+            plain, staged, on_failure = built
             worker = Worker(db, plain, staged=staged, on_failure=on_failure,
                             visibility_seconds=settings.job_visibility_seconds)
             app.state.worker = worker
@@ -56,6 +93,7 @@ def create_app(
         await db.dispose()
 
     app = FastAPI(title="Kinshift", lifespan=lifespan)
+    app.state.handlers = built
 
     async def current_tenant(request: Request) -> UUID:
         token = request.cookies.get(COOKIE)
@@ -150,16 +188,24 @@ def create_app(
                 )
             ).one()
         return {"tenant_id": str(tenant_id), "agency": row.name, "clock_scale": row.clock_scale,
-                "now": row.now.isoformat(),
-                "reader": "model" if settings.llm_api_key and settings.llm_model else "keywords"}
+                "now": row.now.isoformat(), **reading}
+
+    @app.get("/api/reading")
+    async def how_messages_are_read() -> dict:
+        """Who reads a typed message and who words a reply. Open to anyone:
+        the landing page says it before a visitor has typed a word."""
+        return reading
 
     @app.get("/api/people")
     async def people(tenant_id: Tenant, role: str = "caregiver") -> list[dict]:
         async with db.transaction(tenant_id) as conn:
             rows = await conn.execute(
                 text(
-                    "SELECT id, name, role, language, attrs FROM people "
-                    "WHERE role = :role ORDER BY name"
+                    # New families have no names yet, only numbers: listed in
+                    # the order they first wrote, not "1, 10, 2".
+                    "SELECT id, name, role, language, attrs FROM people WHERE role = :role "
+                    "ORDER BY CASE WHEN role = 'enquirer' THEN created_at END, length(name), "
+                    "name"
                 ),
                 {"role": role},
             )
@@ -205,10 +251,14 @@ def create_app(
             rows = await conn.execute(
                 text(
                     """
-                    SELECT m.id, m.direction, m.body, m.status, m.occurred_at
+                    SELECT m.id, m.direction, m.body, m.status, m.occurred_at, m.by_owner
                     FROM messages m
                     JOIN conversations c ON c.id = m.conversation_id
                     WHERE c.person_id = :p AND m.status <> 'cancelled'
+                      -- A reply still waiting to be worded may be replaced by the
+                      -- model's wording a moment later. It is shown once it is sent.
+                      AND NOT (m.direction = 'out' AND m.status = 'queued'
+                               AND m.brief IS NOT NULL)
                     ORDER BY m.id
                     """
                 ),
@@ -216,9 +266,152 @@ def create_app(
             )
             return [
                 {"id": r.id, "direction": r.direction, "body": r.body, "status": r.status,
-                 "at": r.occurred_at.isoformat()}
+                 "at": r.occurred_at.isoformat(), "by_owner": r.by_owner}
                 for r in rows
             ]
+
+    # --- the owner's console (spec 004) ---------------------------------------
+    #
+    # In a sandbox the visitor is the owner. Reading comes from console.py and
+    # every change is one function in owner.py, run in one transaction: if it
+    # is refused, nothing was changed, and the page gets the sentence to show.
+
+    @app.get("/api/cases")
+    async def list_cases(tenant_id: Tenant,
+                         state: Literal["open", "closed"] = "open") -> list[dict]:
+        async with db.transaction(tenant_id) as conn:
+            return await console.list_cases(conn, tenant_id, state)
+
+    @app.get("/api/cases/{case_id}")
+    async def one_case(tenant_id: Tenant, case_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.case_in_full(conn, tenant_id, case_id)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+
+    async def owner_does[T](tenant_id: UUID, action: Callable[..., Awaitable[T]],
+                            *args: object) -> tuple[T, UUID]:
+        """Run one owner action. Returns its result and the tenant, having
+        turned "not allowed now" into 409 and "no such thing" into 404."""
+        async with db.transaction(tenant_id) as conn:
+            if await console.actions_used(conn) >= settings.sandbox_max_owner_actions:
+                raise HTTPException(429, "This sandbox has reached its limit of owner "
+                                         "actions. Start a new sandbox to carry on.")
+            try:
+                return await action(conn, tenant_id, *args), tenant_id
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+            except owner.Refused as refused:
+                raise HTTPException(409, str(refused)) from None
+
+    async def after(tenant_id: UUID, case_id: UUID) -> dict:
+        """The case as the action left it, so the page can show how it ended."""
+        async with db.transaction(tenant_id) as conn:
+            return await console.one_case(conn, tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/search-again")
+    async def search_again(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.search_again, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/assign")
+    async def assign(tenant_id: Tenant, case_id: UUID, body: Assignment) -> dict:
+        await owner_does(tenant_id, owner.assign, case_id, body.caregiver_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/close-unfilled")
+    async def close_unfilled(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.close_unfilled, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/accept")
+    async def accept(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.accept, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/turn-down")
+    async def turn_down(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.turn_down, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/done")
+    async def done(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.done, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.get("/api/chats/{person_id}")
+    async def chat(tenant_id: Tenant, person_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.chat(conn, person_id)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+
+    @app.post("/api/chats/{person_id}/take-over")
+    async def take_over(tenant_id: Tenant, person_id: UUID) -> dict:
+        case_id, _ = await owner_does(tenant_id, owner.take_over, person_id)
+        return {"case_id": str(case_id)}
+
+    @app.post("/api/chats/{person_id}/messages", status_code=202)
+    async def write(tenant_id: Tenant, person_id: UUID, body: OwnerMessage) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            if await console.messages_used(conn) >= settings.sandbox_max_owner_messages:
+                raise HTTPException(429, "This sandbox has reached its limit of owner "
+                                         "messages. Start a new sandbox to carry on.")
+            try:
+                saved = await owner.write(conn, tenant_id, person_id, body.text,
+                                          body.client_message_id)
+            except owner.Refused as refused:
+                raise HTTPException(409, str(refused)) from None
+        return {"duplicate": not saved}
+
+    # --- the front desk (spec 005) ---------------------------------------------
+
+    @app.post("/api/front-desk/visitors", status_code=201)
+    async def new_family(tenant_id: Tenant) -> dict:
+        """Someone who has never written before, for the visitor to write as.
+        They join the same chat, and the same gateway, as everyone else."""
+        async with db.transaction(tenant_id) as conn:
+            try:
+                person = await enquiries.new_enquirer(conn, tenant_id, made_by="visitor")
+            except enquiries.TooMany:
+                raise HTTPException(429, "This sandbox already has its "
+                                         f"{enquiries.MAX_VISITOR_FAMILIES} new families. "
+                                         "Write as one of them.") from None
+        return {"id": str(person.id), "name": person.name}
+
+    @app.get("/api/front-desk/facts")
+    async def desk_facts(tenant_id: Tenant) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            return await console.desk_facts(conn, tenant_id)
+
+    @app.get("/api/enquiries")
+    async def list_enquiries(tenant_id: Tenant,
+                             state: Literal["open", "closed"] = "open") -> list[dict]:
+        async with db.transaction(tenant_id) as conn:
+            return await console.list_enquiries(conn, state)
+
+    @app.get("/api/enquiries/{enquiry_id}")
+    async def one_enquiry(tenant_id: Tenant, enquiry_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.enquiry_in_full(conn, tenant_id, enquiry_id)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+
+    async def close_enquiry(tenant_id: UUID, enquiry_id: UUID, outcome: str) -> dict:
+        await owner_does(tenant_id, owner.close_enquiry, enquiry_id, outcome)
+        async with db.transaction(tenant_id) as conn:
+            return await console.one_enquiry(conn, enquiry_id)
+
+    @app.post("/api/enquiries/{enquiry_id}/won")
+    async def enquiry_won(tenant_id: Tenant, enquiry_id: UUID) -> dict:
+        return await close_enquiry(tenant_id, enquiry_id, "won")
+
+    @app.post("/api/enquiries/{enquiry_id}/lost")
+    async def enquiry_lost(tenant_id: Tenant, enquiry_id: UUID) -> dict:
+        return await close_enquiry(tenant_id, enquiry_id, "lost")
 
     @app.get("/api/shifts")
     async def shifts(tenant_id: Tenant) -> list[dict]:
@@ -252,7 +445,12 @@ def create_app(
     async def cancel_next_shift(conn, tenant_id: UUID) -> UUID:
         """Send "I can't come" as the caregiver booked on the next shift. It does
         not touch the shift: the message goes through the same gateway as any
-        other, and the system does the rest."""
+        other, and the system does the rest.
+
+        The message carries what it means, like every simulated message: which
+        shift it is about. Left to a reader, "Aaj nahi aa paungi" is taken to be
+        about the caregiver's first shift, and from seven to eight, morning and
+        evening, that is the one they are on now, which cannot be cancelled."""
         shift = (
             await conn.execute(
                 text(
@@ -275,6 +473,7 @@ def create_app(
                 external_conversation_id=str(shift.caregiver_id),
                 external_message_id=f"demo-cancel-{shift.id}",
                 body="Aaj nahi aa paungi",
+                sim={"intent": "cancel", "shift_id": str(shift.id)},
             ),
         )
         return shift.id
@@ -297,6 +496,38 @@ def create_app(
                 {"s": str(shift_id), "t": tenant_id},
             )
         return {"shift_id": str(shift_id)}
+
+    @app.post("/api/demo/hard-case", status_code=202)
+    async def demo_hard_case(tenant_id: Tenant) -> dict:
+        """The console's demo (spec 004, 3.10): a shift is cancelled, and the
+        simulated caregivers make it a hard one. The first one asked says "yes,
+        but only after 9" and the rest say no, so the owner gets a condition to
+        decide on and then a shift nobody covered. Nothing is changed here but
+        a setting: the simulator still only sends messages."""
+        async with db.transaction(tenant_id) as conn:
+            shift_id = await cancel_next_shift(conn, tenant_id)
+            await conn.execute(
+                text("UPDATE tenants SET settings = settings || jsonb_build_object("
+                     "'hard_shifts', COALESCE(settings->'hard_shifts', '[]'::jsonb) "
+                     "|| to_jsonb(CAST(:s AS text))) WHERE id = :t"),
+                {"s": str(shift_id), "t": tenant_id},
+            )
+        return {"shift_id": str(shift_id)}
+
+    @app.post("/api/demo/enquiry", status_code=202)
+    async def demo_enquiry(tenant_id: Tenant) -> dict:
+        """The enquiries screen's demo (spec 005, 3.10): a simulated family
+        writes in now and answers each question, so the visitor watches an
+        enquiry go from the first message to a booked callback. Only a person
+        and a timer are made here: the family still only sends messages."""
+        async with db.transaction(tenant_id) as conn:
+            try:
+                person = await sim_families.demo(conn, tenant_id)
+            except enquiries.TooMany:
+                raise HTTPException(429, "This sandbox has had its "
+                                         f"{enquiries.MAX_DEMO_FAMILIES} demo enquiries. "
+                                         "Write as a new family yourself.") from None
+        return {"person_id": str(person.id), "name": person.name}
 
     @app.post("/api/demo/no-show", status_code=202)
     async def demo_no_show(tenant_id: Tenant) -> dict:
@@ -366,7 +597,7 @@ def create_app(
     @app.get("/api/timeline")
     async def timeline(tenant_id: Tenant, after: int = Query(0, ge=0)) -> list[dict]:
         async with db.transaction(tenant_id) as conn:
-            return [_event_json(e) for e in await events.list_after(conn, tenant_id, after)]
+            return [events.as_dict(e) for e in await events.list_after(conn, tenant_id, after)]
 
     @app.get("/api/timeline/stream")
     async def timeline_stream(request: Request, tenant_id: Tenant) -> StreamingResponse:
@@ -385,7 +616,7 @@ def create_app(
                     batch = await events.list_after(conn, tenant_id, last)
                 for event in batch:
                     last = event.id
-                    yield f"id: {event.id}\ndata: {json.dumps(_event_json(event))}\n\n"
+                    yield f"id: {event.id}\ndata: {json.dumps(events.as_dict(event))}\n\n"
                     spoke = time.monotonic()
                 if time.monotonic() - spoke >= settings.stream_keepalive_seconds:
                     yield ": keep-alive\n\n"  # a comment; browsers ignore it
@@ -400,25 +631,24 @@ def create_app(
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def page(path: str) -> FileResponse:
-        """The built web app. A page is a file: `/sandbox` is `sandbox.html`."""
+        """The built web app. A page is a file: `/sandbox` is `sandbox.html`.
+
+        A build gives every script and style file a new name and the pages name
+        them. So a browser must ask again for a page each visit (it is told
+        "unchanged" when it is), and may keep the named files for good. Without
+        this a browser guesses how long a page stays fresh, and after a release
+        shows yesterday's page asking for files that are gone.
+        """
         if site is None or path.startswith("api/"):
             raise HTTPException(404, "Not found")
         wanted = (site / (path or "index.html")).resolve()
         for candidate in (wanted, wanted.with_name(wanted.name + ".html")):
             if candidate.is_relative_to(site) and candidate.is_file():
-                return FileResponse(candidate)
-        return FileResponse(site / "404.html", status_code=404)
+                named_by_the_build = candidate.is_relative_to(site / "_next" / "static")
+                return FileResponse(candidate, headers={
+                    "Cache-Control": KEEP_FOR_GOOD if named_by_the_build else "no-cache"})
+        return FileResponse(site / "404.html", status_code=404,
+                            headers={"Cache-Control": "no-cache"})
 
     return app
 
-
-def _event_json(event: events.Event) -> dict:
-    return {
-        "id": event.id,
-        "type": event.type,
-        "subject_type": event.subject_type,
-        "subject_id": event.subject_id,
-        "reason": event.reason,
-        "data": event.data,
-        "at": event.occurred_at.isoformat(),
-    }

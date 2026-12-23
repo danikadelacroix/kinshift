@@ -82,6 +82,7 @@ async def test_a_message_goes_in_and_every_step_shows_on_the_timeline(
         "conversation.read",
         "message.queued",
         "owner.notified",
+        "case.opened",      # spec 004: "the owner is told" now opens a case as well
         "message.sent",
     ]
     assert all(event["reason"] for event in timeline if event["type"] == "conversation.read")
@@ -114,6 +115,41 @@ async def test_empty_or_huge_messages_are_rejected(visitor: httpx.AsyncClient) -
 
     assert (await _send(visitor, person_id, "")).status_code == 422
     assert (await _send(visitor, person_id, "x" * 1001)).status_code == 422
+
+
+async def test_the_demo_cancels_the_shift_it_names_when_its_caregiver_is_at_work_now(
+    db: Database, visitor: httpx.AsyncClient
+) -> None:
+    """Found by the clock: the suite passed all day and failed at 7:26 in the
+    evening. From seven to eight, morning and evening, the next shift more
+    than an hour away belongs to someone who is on a shift now. "Aaj nahi aa
+    paungi" was read as being about the shift under way, which cannot be
+    cancelled, so the button did nothing but call the owner. Here the
+    caregiver is put at work whatever the hour."""
+    tenant_id, _ = await _start(visitor)
+    async with db.transaction(tenant_id) as conn:
+        await conn.execute(text(
+            """
+            INSERT INTO shifts (id, tenant_id, client_id, caregiver_id, starts_at, ends_at,
+                                status, checked_in_at)
+            SELECT gen_random_uuid(), tenant_id, client_id, caregiver_id,
+                   tenant_now(tenant_id) - interval '11 hours',
+                   tenant_now(tenant_id) + interval '30 minutes',
+                   'checked_in', tenant_now(tenant_id) - interval '11 hours'
+            FROM shifts
+            WHERE status = 'scheduled' AND caregiver_id IS NOT NULL
+              AND starts_at > tenant_now(tenant_id) + interval '1 hour'
+            ORDER BY starts_at, id LIMIT 1
+            """))
+
+    cancelled = (await visitor.post("/api/demo/cancel")).json()
+    await _run(db, tenant_id)
+
+    shift = next(s for s in (await visitor.get("/api/shifts")).json()
+                 if s["id"] == cancelled["shift_id"])
+    assert shift["status"] == "searching" and shift["caregiver"] is None
+    types = [event["type"] for event in (await visitor.get("/api/timeline")).json()]
+    assert "owner.notified" not in types, "nobody had to be called"
 
 
 async def test_the_demo_button_cancels_a_shift_and_the_search_starts(

@@ -163,7 +163,7 @@ first, then adding a failing test, then the code.
 
 | # | What was wrong | New behaviour | Check |
 |---|---|---|---|
-| H1 | If a confirmed replacement cancelled, their offer stayed accepted, the database refused the next "yes", and the shift was stuck searching. | Cancelling a confirmed shift closes that caregiver's offer (status `cancelled`) and a fresh search starts. People asked in the first search are not asked again. | 18 |
+| H1 | If a confirmed replacement cancelled, their offer stayed accepted, the database refused the next "yes", and the shift was stuck searching. | Cancelling a confirmed shift closes that caregiver's offer (status `cancelled`) and a fresh search starts. People asked in the first search are not asked again. (Changed by spec 004, section 3.5: those who never answered are asked again.) | 18 |
 | H2 | "Busy" and the 8-hour rest rule were checked when asking, not when accepting, so one caregiver could accept two clashing shifts. | At the moment of accepting, the caregiver's other shifts are checked again. If they clash, nobody is confirmed by that reply, the offer is withdrawn, and they are told it is no longer available. | 19 |
 | H3 | A job that failed on every attempt was silent: the message went unanswered and nobody was told. | A job that gives up is recorded on the timeline. If it was reading a chat, the person gets the "coordinator will reply" message and the owner is told. If it was a search timer, the shift is escalated. | 20 |
 | H4 | A caregiver who once lost an offer got "this shift is filled" in reply to any later message, for ever. | That reply is given only within 12 hours of the offer closing and before the shift ends. After that they are treated as having nothing open. | 21 |
