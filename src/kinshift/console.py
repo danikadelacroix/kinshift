@@ -12,7 +12,18 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import cases, enquiries, events, front_desk, gateway, owner, shift_monitor
+from kinshift import (
+    applications,
+    cases,
+    enquiries,
+    events,
+    front_desk,
+    gateway,
+    marks,
+    owner,
+    recruiter,
+    shift_monitor,
+)
 from kinshift.db import from_json
 
 # Who decided what, in the owner's words. The page shows these as they are.
@@ -141,7 +152,7 @@ async def chat(conn: AsyncConnection, person_id: UUID) -> dict:
     person = (
         await conn.execute(
             text("SELECT id, name, role FROM people WHERE id = :p "
-                 "AND role IN ('caregiver', 'family', 'enquirer')"),
+                 "AND role IN ('caregiver', 'family', 'enquirer', 'applicant')"),
             {"p": person_id},
         )
     ).first()
@@ -234,6 +245,205 @@ def _enquiry(row: Any) -> dict:
         "closed_at": row.closed_at.isoformat() if row.closed_at else None,
         "chat": {"person_id": str(row.person_id), "name": row.person, **_chat_state(row.held)},
         "actions": owner.allowed_for_enquiry(row.stage),
+    }
+
+
+# --- applications (spec 008, section 3.11) ---------------------------------------
+
+_APPLICATIONS = """
+    SELECT a.id, a.seq, a.stage, a.asked, a.opened_at, a.finished_at, a.decided_at,
+           a.marked_by, a.marked_at, a.mark_failed_at,
+           p.id AS person_id, p.name AS person, p.language,
+           EXISTS (SELECT 1 FROM conversations h
+                   WHERE h.person_id = p.id AND h.human_control) AS held,
+           (SELECT max(m.occurred_at) FROM messages m JOIN conversations c
+              ON c.id = m.conversation_id
+             WHERE c.person_id = p.id AND m.direction = 'in') AS last_wrote_at
+    FROM applications a JOIN people p ON p.id = a.person_id
+"""
+
+
+async def list_applications(conn: AsyncConnection, tenant_id: UUID,
+                            stage: str | None = None, *, model: bool = False) -> list[dict]:
+    """Applications, newest first: all of them, or those in one stage. Never
+    in any other order: no mark sorts or filters a list (rules 47 and 49).
+    `model` says whether a model is there to mark answers."""
+    rows = (
+        await conn.execute(
+            text(_APPLICATIONS + "WHERE CAST(:stage AS text) IS NULL OR a.stage = :stage "
+                                 "ORDER BY a.seq DESC LIMIT :n"),
+            {"stage": stage, "n": OPEN_SHOWN},
+        )
+    ).all()
+    facts = await recruiter.facts_of(conn, tenant_id)
+    return [_application(row, await applications.answers(conn, row.id), facts, model)
+            for row in rows]
+
+
+async def one_application(conn: AsyncConnection, tenant_id: UUID,
+                          application_id: UUID, *, model: bool = False) -> dict:
+    row = (
+        await conn.execute(text(_APPLICATIONS + "WHERE a.id = :id"), {"id": application_id})
+    ).first()
+    if row is None:
+        raise cases.NotFound("There is no such application.")
+    return _application(row, await applications.answers(conn, row.id),
+                        await recruiter.facts_of(conn, tenant_id), model)
+
+
+async def application_in_full(conn: AsyncConnection, tenant_id: UUID,
+                              application_id: UUID, *, model: bool = False) -> dict:
+    """One application: each question as it is asked, its answer, the exact
+    messages behind the answer, and every step about this person. Under each
+    situation, the agency's checklist with a mark for each item (spec 009,
+    section 3.10)."""
+    listed = await one_application(conn, tenant_id, application_id, model=model)
+    facts = await recruiter.facts_of(conn, tenant_id)
+    answers = await applications.answers(conn, application_id)
+    language = (
+        await conn.execute(text("SELECT p.language FROM applications a JOIN people p "
+                                "ON p.id = a.person_id WHERE a.id = :id"),
+                           {"id": application_id})
+    ).scalar_one()
+    wanted = sorted({message for answer in answers.values() for message in answer.message_ids})
+    messages = {
+        row.id: {"id": row.id, "body": row.body, "at": row.occurred_at.isoformat()}
+        for row in await conn.execute(
+            text("SELECT id, body, occurred_at FROM messages WHERE id = ANY(:ids)"),
+            {"ids": wanted})
+    }
+    times_asked = dict(
+        (await conn.execute(
+            text("SELECT data->>'question', count(*) FROM events "
+                 "WHERE type = 'application.asked' AND subject_id = :id GROUP BY 1"),
+            {"id": str(application_id)})).all()
+    )
+    skills = {skill.key: skill.english for skill in facts.skills}
+    marked = {
+        (row.question, row.item): row for row in await conn.execute(
+            text("SELECT question, item, mark, quote, message_id, starts, ends "
+                 "FROM application_marks WHERE application_id = :id"), {"id": application_id})
+    }
+    questions = []
+    for question in applications.QUESTIONS:
+        answer = answers.get(question)
+        checklist = _checklist(question, facts, marked)
+        questions.append({
+            "question": question,
+            "label": applications.QUESTION_WORDS[question],
+            "asked": recruiter.reply((f"ask {question}",), facts, language),
+            "times_asked": times_asked.get(question, 0),
+            "state": _answer_state(question, answer, listed["asked"]),
+            "said": applications.said(question, answer, skills) or None,
+            "value": answer.value if answer else None,
+            "messages": [messages[message] for message in (answer.message_ids if answer else ())
+                         if message in messages],
+            # A situation's items, each with its mark in words. A found one
+            # has the applicant's own words and where they are in which of
+            # the messages above. Empty for the five facts.
+            "checklist": checklist,
+            # "3 of 4 found", written here: a screen formats no count.
+            "found": _found_of(checklist),
+        })
+    trail = await events.about(conn, tenant_id, person_id=UUID(listed["person"]["id"]))
+    # It is one person's story: naming them on every step is noise.
+    return {**listed, "questions": questions,
+            "trail": [{**events.as_dict(event), "who": None} for event in trail]}
+
+
+def _answer_state(question: str, answer: applications.Answer | None,
+                  asked: str | None) -> str:
+    """answered, not_answered (asked twice), asked (open now) or waiting."""
+    if answer is not None:
+        return "answered" if answer.answered else "not_answered"
+    return "asked" if question == asked else "waiting"
+
+
+def _checklist(question: str, facts: recruiter.Facts, marked: dict) -> list[dict]:
+    if question not in applications.SITUATIONS:
+        return []
+    index = applications.SITUATIONS.index(question)
+    items = facts.checklist[index] if index < len(facts.checklist) else ()
+    listed = []
+    for item in items:
+        mark = marked.get((question, item.key))
+        found = mark is not None and mark.mark == marks.FOUND
+        listed.append({
+            "item": item.key,
+            "says": item.english,
+            "mark": mark.mark if mark else None,
+            "mark_label": marks.MARK_WORDS[mark.mark] if mark else None,
+            "quote": {"text": mark.quote, "message_id": mark.message_id, "start": mark.starts,
+                      "end": mark.ends} if found else None,
+        })
+    return listed
+
+
+def _found_of(checklist: list[dict]) -> str | None:
+    """One situation's marks as a sentence. Only ever inside one application,
+    for one situation (rule 49): nothing adds these up or compares them."""
+    given = [item["mark"] for item in checklist if item["mark"] is not None]
+    if not given:
+        return None
+    if all(mark == marks.NO_ANSWER for mark in given):
+        return marks.MARK_WORDS[marks.NO_ANSWER]
+    return f"{given.count(marks.FOUND)} of {len(given)} found"
+
+
+# Shown wherever keyword marks are (rule 52).
+KEYWORD_CAUTION = ("Keyword matching looks for words. It cannot tell \"would\" from "
+                   "\"would not\", so read each quote in its message.")
+
+
+def _checked(row: Any) -> dict:
+    """Whether an application has been held against the checklist, in words,
+    and by what. Never how much was found: that is only inside the
+    application (rule 49)."""
+    state, label, by = "waiting", "Not checked yet", None
+    if row.finished_at is None:
+        state, label = "not_finished", "The interview is not finished"
+    elif row.marked_by == marks.NOBODY:
+        state, label = "nothing", "Neither situation was answered, so there was nothing to check"
+    elif row.marked_by is not None:
+        state, by = "checked", row.marked_by
+        label = ("Checked by a model" if by == marks.MODEL else "Checked by keyword matching")
+    elif row.mark_failed_at is not None:
+        state, label = "failed", "The answers could not be checked. You can ask again."
+    return {"state": state, "label": label, "by": by,
+            "at": row.marked_at.isoformat() if row.marked_at else None,
+            "caution": KEYWORD_CAUTION if by == marks.KEYWORDS else None}
+
+
+def _application(row: Any, answers: dict[str, applications.Answer],
+                 facts: recruiter.Facts, model: bool = False) -> dict:
+    skills = {skill.key: skill.english for skill in facts.skills}
+    return {
+        "id": str(row.id),
+        "person": {"id": str(row.person_id), "name": row.person},
+        "stage": row.stage,
+        "stage_label": applications.STAGE_WORDS[row.stage],
+        # The question that is open now, if the interview is still going.
+        "asked": row.asked,
+        # The five facts as one line each. A screen shows `said` as it is.
+        "facts": [
+            {"question": question, "label": applications.QUESTION_WORDS[question],
+             "state": _answer_state(question, answers.get(question), row.asked),
+             "said": applications.said(question, answers.get(question), skills) or None,
+             "value": answers[question].value if question in answers else None}
+            for question in applications.FACTS
+        ],
+        # How many of the seven questions have an answer in their own words.
+        "answered": sum(answer.answered for answer in answers.values()),
+        "of": len(applications.QUESTIONS),
+        "opened_at": row.opened_at.isoformat(),
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "decided_at": row.decided_at.isoformat() if row.decided_at else None,
+        "last_wrote_at": row.last_wrote_at.isoformat() if row.last_wrote_at else None,
+        "chat": {"person_id": str(row.person_id), "name": row.person, **_chat_state(row.held)},
+        "checked": _checked(row),
+        "actions": owner.allowed_for_application(
+            row.stage, finished=row.finished_at is not None, marked_by=row.marked_by,
+            model=model),
     }
 
 

@@ -402,7 +402,7 @@ async def read(desk: DeskReader, seen: Seen, tenant_id: UUID, conversation_id: U
         if not typed:
             # Every message came from the simulator, which knows what its
             # families mean. No reader is asked, so a simulated day costs nothing.
-            form = sim_families.meaning(meant, seen.context)
+            form = sim_families.meaning(meant, seen.context, bodies)
         else:
             try:
                 form = await interpret_enquiry(desk if seen.may_use_model else KEYWORDS, bodies,
@@ -524,7 +524,7 @@ async def handle_turn(conn: AsyncConnection, tenant_id: UUID, conversation_id: U
     elif move.kind == "after_hand_over":
         await cases.note_chat(conn, tenant_id, person_id, move.reason, bodies)
 
-    language = await _language(conn, person_id, form, bodies)
+    language = await answer_language(conn, person_id, form.language, bodies)
     # The fixed sentence is what is saved, and what goes if the draft fails
     # (rule 6). A reply marked "once" is never worded: it is a repeat, and
     # "the same words" has to stay a thing code can compare.
@@ -569,16 +569,17 @@ async def _facts(conn: AsyncConnection, tenant_id: UUID) -> tuple[Facts, datetim
     return facts_from(from_json(row.settings), row.timezone), row.now
 
 
-async def _language(conn: AsyncConnection, person_id: UUID, form: EnquiryForm,
-                    bodies: Sequence[str]) -> str:
-    """The language to answer in. It follows what the person writes, but a
-    one-word message ("Hello", "Ok") is too little to change it on."""
+async def answer_language(conn: AsyncConnection, person_id: UUID, written_in: str | None,
+                          bodies: Sequence[str]) -> str:
+    """The language to answer in. It follows what the person writes
+    (`written_in`), but a one-word message ("Hello", "Ok") is too little to
+    change it on."""
     language = (
         await conn.execute(text("SELECT language FROM people WHERE id = :p"), {"p": person_id})
     ).scalar_one()
     words = sum(len(body.split()) for body in bodies)
-    if form.language and form.language != language and words >= 3:
+    if written_in and written_in != language and words >= 3:
         await conn.execute(text("UPDATE people SET language = :l WHERE id = :p"),
-                           {"l": form.language, "p": person_id})
-        return form.language
+                           {"l": written_in, "p": person_id})
+        return written_in
     return language

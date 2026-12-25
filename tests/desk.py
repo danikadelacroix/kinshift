@@ -108,7 +108,7 @@ def understood(messages: list[str], context: dict) -> str:
     if AREA in said:
         form["area"] = context["areas"].index(AREA) + 1
     if ELSEWHERE in said:
-        form["area"] = "elsewhere"
+        form["area"], form["place"] = "elsewhere", "Noida"
     if TOMORROW in said:
         form["start"] = str(today + timedelta(days=1))
     if DAY_AFTER in said:

@@ -10,8 +10,8 @@ from uuid import UUID
 import pytest
 from sqlalchemy import text
 
-from kinshift import shift_monitor, simulator, tenants
-from kinshift.db import Database
+from kinshift import gateway, shift_monitor, simulator, spend, tenants
+from kinshift.db import Database, from_json
 from kinshift.llm import ScriptedReader
 from tests.agency import BUT, CANCEL, GARBAGE, HUH, NO, YES, Agency, build_agency
 from tests.desk import TooMany
@@ -253,28 +253,60 @@ async def test_check_12_a_bad_form_from_the_model_is_never_acted_on(agency: Agen
     assert len(await agency.sent_to(person)) == 2, "treated as unclear: one question"
 
 
-async def test_check_13_past_the_model_limit_no_call_is_made(db: Database, tenant: UUID) -> None:
+# --- a limit and a caregiver (spec 007, section 3.3; replaces check 13) ---------------------
+
+
+async def _cap(db: Database, tenant: UUID, calls: int) -> None:
     async with db.transaction() as conn:
         await conn.execute(
-            text("UPDATE tenants SET settings = settings || '{\"model_call_cap\": 1}' "
-                 "WHERE id = :t"), {"t": tenant})
+            text("UPDATE tenants SET settings = settings || :cap WHERE id = :t"),
+            {"cap": f'{{"model_call_cap": {calls}}}', "t": tenant})
+
+
+async def test_check_144_past_the_sandboxs_cap_keywords_read_a_caregivers_reply(
+    db: Database, tenant: UUID,
+) -> None:
+    """A limit used to give the reply to the owner: "the coordinator will
+    reply", and a shift left searching. With no key at all the same "Haan"
+    is read by keywords and confirms. A limit must not be worse than no key."""
+    await _cap(db, tenant, 1)
     agency = await build_agency(db, tenant, START)
     await cancelled(agency)  # uses the one allowed call
     assert len(agency.reader.calls) == 1
 
     await agency.says(agency.spare[0], YES)
 
-    assert len(agency.reader.calls) == 1
-    assert (await agency.shift_row()).status == "searching", "nothing was decided"
-    notified = await agency.events("owner.notified")
-    assert len(notified) == 1 and "limit" in notified[0].reason
+    assert len(agency.reader.calls) == 1, "no model was asked past the cap"
+    shift = await agency.shift_row()
+    assert (shift.status, shift.caregiver_id) == ("confirmed", agency.spare[0])
+    assert await agency.events("owner.notified") == []
+    assert await agency.cases() == []
+    assert await agency.events("job.failed") == []
 
 
-async def test_a_provider_at_its_limit_is_handled_like_our_own_limit_for_a_caregiver(
+async def test_check_145_with_the_days_cap_spent_keywords_read_a_caregivers_reply(
     db: Database, tenant: UUID,
 ) -> None:
-    """Spec 006, section 7: a refusal for rate is a limit, not a failure. The
-    reply is not tried again for half a minute and then called unreadable."""
+    agency = await build_agency(db, tenant, START)
+    agency.budget = spend.Budget(daily_cap=1)
+    await cancelled(agency)  # the day's one call
+
+    await agency.says(agency.spare[0], YES)
+
+    assert len(agency.reader.calls) == 1
+    shift = await agency.shift_row()
+    assert (shift.status, shift.caregiver_id) == ("confirmed", agency.spare[0])
+    [said] = await agency.events("model.limit_reached")
+    assert from_json(said.data)["cap"] == spend.SITE
+    assert await agency.events("owner.notified") == []
+
+
+async def test_check_145_a_provider_at_its_limit_and_keywords_read_a_caregivers_reply(
+    db: Database, tenant: UUID,
+) -> None:
+    """A refusal for rate is a limit, not a failure (spec 006, section 7): the
+    model is asked once, keywords read the same reply at once, and the job is
+    not tried again."""
     def refuses(messages: list[str], items: list[str]) -> str:
         raise TooMany()
 
@@ -285,10 +317,74 @@ async def test_a_provider_at_its_limit_is_handled_like_our_own_limit_for_a_careg
     await agency.says(agency.spare[0], YES)
 
     assert len(agency.reader.calls) == 1, "asked once, not again"
-    assert (await agency.shift_row()).status == "searching", "nothing was decided"
-    notified = await agency.events("owner.notified")
-    assert len(notified) == 1 and "limit" in notified[0].reason
+    shift = await agency.shift_row()
+    assert (shift.status, shift.caregiver_id) == ("confirmed", agency.spare[0])
+    [said] = await agency.events("model.limit_reached")
+    assert from_json(said.data)["cap"] == spend.PROVIDER
+    assert await agency.events("owner.notified") == []
     assert await agency.events("job.failed") == []
+
+
+async def test_check_146_the_timeline_says_which_limit_it_was_once(
+    db: Database, tenant: UUID,
+) -> None:
+    await _cap(db, tenant, 1)
+    agency = await build_agency(db, tenant, START)
+    await cancelled(agency)
+
+    # Two replies past the cap. Keywords cannot read the first, so it gets
+    # the one clarifying question, as an unclear reply always has.
+    await agency.says(agency.spare[0], HUH)
+    await agency.says(agency.spare[0], YES)
+
+    [said] = await agency.events("model.limit_reached")
+    assert from_json(said.data)["cap"] == spend.SANDBOX and "keywords" in said.reason
+    assert (await agency.shift_row()).status == "confirmed"
+    assert len(agency.reader.calls) == 1
+
+
+async def test_check_147_a_reader_that_fails_for_another_reason_is_still_tried_again(
+    db: Database, tenant: UUID,
+) -> None:
+    """Only a limit makes keywords read. A reader that is down is a failure:
+    the job is tried again, and keywords do not quietly take over."""
+    def down(messages: list[str], items: list[str]) -> str:
+        raise RuntimeError("the provider is down")
+
+    agency = await build_agency(db, tenant, START)
+    await cancelled(agency)
+    agency.reader = ScriptedReader(down)
+
+    await agency.says(agency.spare[0], YES)
+
+    assert (await agency.shift_row()).status == "searching", "keywords did not take over"
+    assert await agency.events("model.limit_reached") == []
+    assert len(agency.reader.calls) >= 1
+
+
+async def test_check_147_a_simulated_reply_costs_no_call_and_meets_no_limit(
+    db: Database, tenant: UUID,
+) -> None:
+    """A simulated person's message carries what it means, so no reader is
+    asked. It must not count against a cap either, or a sandbox's own
+    simulated caregivers would use up the visitor's sixty calls."""
+    await _cap(db, tenant, 1)
+    agency = await build_agency(db, tenant, START)
+    await cancelled(agency)  # uses the one allowed call
+    used = (await agency.one("SELECT model_calls FROM tenants WHERE id = :t", t=tenant))[0]
+
+    async with db.transaction(tenant) as conn:
+        await gateway.receive(conn, gateway.Inbound(
+            tenant_id=tenant, person_id=agency.spare[0], channel="sim",
+            external_conversation_id=str(agency.spare[0]), external_message_id="sim-1",
+            body=YES, sim={"intent": "accept", "shift_id": str(agency.shift)}))
+    await agency.deliver()
+
+    shift = await agency.shift_row()
+    assert (shift.status, shift.caregiver_id) == ("confirmed", agency.spare[0])
+    assert (await agency.one("SELECT model_calls FROM tenants WHERE id = :t", t=tenant))[0] == used
+    assert await agency.events("model.limit_reached") == [], "no limit was met: nobody was asked"
+    assert len(agency.reader.calls) == 1
 
 
 async def test_check_14_every_step_has_a_reason_and_other_tenants_see_nothing(

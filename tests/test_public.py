@@ -175,6 +175,12 @@ async def test_asking_again_returns_the_sandbox_you_already_have(
 
 async def test_health_says_when_the_worker_has_stopped_looking_for_work(db: Database) -> None:
     app = create_app(db, Settings(inline_worker=True, debounce_seconds=0.05))
+    hung = asyncio.Event()
+
+    async def never_returns() -> bool:
+        await hung.wait()
+        return False
+
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -182,9 +188,18 @@ async def test_health_says_when_the_worker_has_stopped_looking_for_work(db: Data
             well = await client.get("/api/health")
             assert well.status_code == 200 and well.json()["worker"] == "running"
 
-            app.state.worker.last_looked -= 120  # as if it had hung two minutes ago
-            stuck = await client.get("/api/health")
-            assert stuck.status_code == 503 and stuck.json()["worker"] == "stuck"
+            # A worker that hung two minutes ago: it is inside one job and does
+            # not look again. Moving its clock back is not enough on its own.
+            # The app's worker takes any agency's jobs, and in a full run it
+            # finds other tests' and looks again before the question is asked
+            # (found 24 Dec 2026: this test passed alone and failed in the suite).
+            try:
+                app.state.worker.run_once = never_returns
+                app.state.worker.last_looked -= 120
+                stuck = await client.get("/api/health")
+                assert stuck.status_code == 503 and stuck.json()["worker"] == "stuck"
+            finally:
+                hung.set()  # or the app could never stop its worker
 
 
 async def test_health_without_a_worker_in_this_process_is_still_well(

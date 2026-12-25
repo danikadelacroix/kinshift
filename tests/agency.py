@@ -73,6 +73,12 @@ class Agency:
     # Stands in for the model that reads a family's enquiry (tests/desk.py).
     desk: ScriptedDeskReader = field(default_factory=lambda: ScriptedDeskReader("{}"))
 
+    # Stands in for a model that reads an applicant's answers (tests/recruit.py);
+    # None: keyword matching, as in the app.
+    recruit: Any = None
+    # Stands in for a model that marks an applicant's answers against the
+    # checklist (spec 009); None: keyword matching, as with no key.
+    marker: Any = None
     # Stands in for the model that words the front desk's replies; None: fixed sentences.
     writer: Any = None
     writer_timeout: float = 8.0
@@ -81,7 +87,7 @@ class Agency:
     def worker(self) -> Worker:
         plain, staged, on_failure = handlers.build(
             self.reader, self.desk, self.writer, budget=self.budget,
-            writer_timeout=self.writer_timeout)
+            writer_timeout=self.writer_timeout, recruit=self.recruit, marker=self.marker)
         return Worker(self.db, plain, staged=staged, on_failure=on_failure,
                       only_tenant=self.tenant)
 

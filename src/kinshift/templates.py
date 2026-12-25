@@ -262,6 +262,121 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "english": "These are the agency's rates. The coordinator will talk to you about it.",
         "hindi": "ये एजेंसी के तय रेट हैं। कोऑर्डिनेटर इस बारे में आपसे बात करेंगे।",
     },
+    # The recruiter (spec 008). Rule 39: none of these tells a decision, or
+    # promises work, pay or a date. Rule 42: the first one says what this chat is.
+    "recruit_hello": {
+        "hinglish": "Namaste. Yeh agency ki automatic chat hai. Aapke jawab agency ke ek vyakti "
+                    "padhenge, aur faisla wahi karenge. Kuch sawaal hain.",
+        "english": "Hello. This is the agency's automated chat. A person at the agency reads "
+                   "your answers, and that person decides. There are a few questions.",
+        "hindi": "नमस्ते। यह एजेंसी की ऑटोमैटिक चैट है। आपके जवाब एजेंसी के एक व्यक्ति पढ़ेंगे, "
+                 "और फ़ैसला वही करेंगे। कुछ सवाल हैं।",
+    },
+    "recruit_ask_experience": {
+        "hinglish": "Aapko mareezon ya buzurgon ki dekhbhaal ke kaam ka kitne saal ka anubhav hai?",
+        "english": "How many years have you worked caring for patients or elderly people?",
+        "hindi": "आपको मरीज़ों या बुज़ुर्गों की देखभाल के काम का कितने साल का अनुभव है?",
+    },
+    "recruit_again_experience": {
+        "hinglish": "Maaf kijiye, samajh nahi aaya. Kitne saal ka anubhav hai? Sirf number likh "
+                    "dijiye, jaise 5. Naye hain to 0.",
+        "english": "Sorry, I didn't understand. How many years of experience? Just the number, "
+                   "like 5. If you are new, write 0.",
+        "hindi": "माफ़ कीजिए, समझ नहीं आया। कितने साल का अनुभव है? सिर्फ़ नंबर लिख दीजिए, "
+                 "जैसे 5। नए हैं तो 0।",
+    },
+    "recruit_ask_skills": {
+        "hinglish": "Inme se kaun sa kaam aapne kiya hai? {skills}. Number likh dijiye, ya "
+                    "\"koi nahi\".",
+        "english": "Which of these have you done? {skills}. Reply with the numbers, or \"none\".",
+        "hindi": "इनमें से कौन सा काम आपने किया है? {skills}। नंबर लिख दीजिए, या \"कोई नहीं\"।",
+    },
+    "recruit_again_skills": {
+        "hinglish": "Maaf kijiye, samajh nahi aaya. Jo kaam kiye hain unke number likh dijiye, "
+                    "jaise \"1 aur 3\". Koi nahi kiya to \"koi nahi\".",
+        "english": "Sorry, I didn't understand. Write the numbers of the ones you have done, "
+                   "like \"1 and 3\". If none, write \"none\".",
+        "hindi": "माफ़ कीजिए, समझ नहीं आया। जो काम किए हैं उनके नंबर लिख दीजिए, जैसे "
+                 "\"1 और 3\"। कोई नहीं किया तो \"कोई नहीं\"।",
+    },
+    "recruit_ask_areas": {
+        "hinglish": "Aap in mein se kin ilaakon mein kaam kar sakte hain? {areas}.",
+        "english": "Which of these areas can you work in? {areas}.",
+        "hindi": "आप इनमें से किन इलाकों में काम कर सकते हैं? {areas}।",
+    },
+    "recruit_again_areas": {
+        "hinglish": "Maaf kijiye, samajh nahi aaya. Ilaake ka naam likh dijiye, jaise "
+                    "\"{example}\". Koi nahi to \"koi nahi\".",
+        "english": "Sorry, I didn't understand. Write the name of the area, like "
+                   "\"{example}\". If none, write \"none\".",
+        "hindi": "माफ़ कीजिए, समझ नहीं आया। इलाके का नाम लिख दीजिए, जैसे \"{example}\"। "
+                 "कोई नहीं तो \"कोई नहीं\"।",
+    },
+    "recruit_ask_shifts": {
+        "hinglish": "Aap kaun si shift kar sakte hain: din ki, raat ki, ya poore 24 ghante ki? "
+                    "Ek se zyada bhi likh sakte hain.",
+        "english": "Which shifts can you work: day, night, or a full 24 hours? You can name "
+                   "more than one.",
+        "hindi": "आप कौन सी शिफ्ट कर सकते हैं: दिन की, रात की, या पूरे 24 घंटे की? "
+                 "एक से ज़्यादा भी लिख सकते हैं।",
+    },
+    "recruit_again_shifts": {
+        "hinglish": "Maaf kijiye, samajh nahi aaya. Din, raat ya 24 ghante likh dijiye, jaise "
+                    "\"din aur raat\".",
+        "english": "Sorry, I didn't understand. Write day, night or 24 hours, like "
+                   "\"day and night\".",
+        "hindi": "माफ़ कीजिए, समझ नहीं आया। दिन, रात या 24 घंटे लिख दीजिए, जैसे "
+                 "\"दिन और रात\"।",
+    },
+    # The pay question and its second form name no amount (check 168).
+    "recruit_ask_pay": {
+        "hinglish": "Aap kitni tankhwah ki ummeed rakhte hain? Rakam likhiye, aur bataiye ki "
+                    "ek shift ki hai ya poore mahine ki.",
+        "english": "What pay do you expect? Write the amount, and say whether it is for one "
+                   "shift or for a month.",
+        "hindi": "आप कितनी तनख़्वाह की उम्मीद रखते हैं? रकम लिखिए, और बताइए कि एक शिफ्ट की है "
+                 "या पूरे महीने की।",
+    },
+    "recruit_again_pay": {
+        "hinglish": "Maaf kijiye, samajh nahi aaya. Sirf rakam likh dijiye, aur saath mein "
+                    "\"mahina\" ya \"shift\".",
+        "english": "Sorry, I didn't understand. Just write the amount, and \"month\" or "
+                   "\"shift\" with it.",
+        "hindi": "माफ़ कीजिए, समझ नहीं आया। सिर्फ़ रकम लिख दीजिए, और साथ में \"महीना\" या "
+                 "\"शिफ्ट\"।",
+    },
+    # The situation is the agency's own, kept in its settings.
+    "recruit_ask_situation": {
+        "hinglish": "{situation}", "english": "{situation}", "hindi": "{situation}",
+    },
+    "recruit_again_situation": {
+        "hinglish": "Kripya thoda aur likhiye: us sthiti mein aap kya-kya karenge? Do-teen "
+                    "vaakya kaafi hain.",
+        "english": "Please write a little more: what would you do in that situation? Two or "
+                   "three sentences are enough.",
+        "hindi": "कृपया थोड़ा और लिखिए: उस स्थिति में आप क्या-क्या करेंगे? दो-तीन वाक्य काफ़ी हैं।",
+    },
+    "recruit_no_ids": {
+        "hinglish": "Kripya yahan Aadhaar, PAN ya koi bhi ID number mat bhejiye. Documents "
+                    "coordinator aapse milkar dekhenge.",
+        "english": "Please do not send an Aadhaar, PAN or any other ID number here. The "
+                   "coordinator will ask for documents in person.",
+        "hindi": "कृपया यहाँ आधार, पैन या कोई भी आईडी नंबर मत भेजिए। दस्तावेज़ कोऑर्डिनेटर "
+                 "आपसे मिलकर देखेंगे।",
+    },
+    "recruit_done": {
+        "hinglish": "Dhanyavaad, sawaal poore ho gaye. Aapke jawab agency ke ek vyakti padhenge "
+                    "aur aapko call karenge.",
+        "english": "Thank you, those were all the questions. A person at the agency will read "
+                   "your answers and call you.",
+        "hindi": "धन्यवाद, सवाल पूरे हो गए। आपके जवाब एजेंसी के एक व्यक्ति पढ़ेंगे और "
+                 "आपको कॉल करेंगे।",
+    },
+    "recruit_received": {
+        "hinglish": "Aapka message mil gaya hai. Agency ke coordinator ise padhenge.",
+        "english": "We have your message. The agency's coordinator will read it.",
+        "hindi": "आपका संदेश मिल गया है। एजेंसी के कोऑर्डिनेटर इसे पढ़ेंगे।",
+    },
 }
 
 

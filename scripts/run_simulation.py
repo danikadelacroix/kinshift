@@ -27,6 +27,14 @@ adds twelve simulated families to each agency, who write in to the front desk
 (spec 005, section 3.9), with three workers. It writes
 docs/results/front-desk.md and leaves simulation.md alone, so the shift figures
 stay comparable. Add --owner to have a simulated owner act as well.
+
+    uv run python scripts/run_simulation.py --runs 300 --recruiter
+
+adds ten simulated applicants to each agency, who are interviewed by the
+recruiter (spec 008, section 3.10), with three workers. It writes
+docs/results/recruiter.md and leaves the other two files alone. With --owner a
+simulated owner shortlists and closes some of them, a few before the interview
+is over; that run is printed and not written.
 """
 
 import argparse
@@ -42,8 +50,10 @@ from kinshift.simulator import Outcome, run_scenario
 
 RESULTS = Path(__file__).resolve().parent.parent / "docs" / "results" / "simulation.md"
 FRONT_DESK = RESULTS.with_name("front-desk.md")
+RECRUITER = RESULTS.with_name("recruiter.md")
 EARLIER = "## Earlier runs"
 FAMILIES = 12
+APPLICANTS = 10
 
 
 def earlier_runs() -> list[str]:
@@ -111,8 +121,79 @@ def front_desk_report(outcomes: list[Outcome], runs: int, first_seed: int, secon
     return lines
 
 
+def recruiter_report(outcomes: list[Outcome], runs: int, first_seed: int, seconds: float,
+                     owner: bool) -> list[str]:
+    """What the simulated applicants' interviews came to (spec 008, section 3.10)."""
+    broken = [o for o in outcomes if o.violations]
+    total = lambda name: sum(getattr(o, name) for o in outcomes)  # noqa: E731
+    could, finished = total("could_finish"), total("finished_as_meant")
+    took = sorted(messages for o in outcomes for messages in o.interview_messages)
+    ended: dict[str, int] = {}
+    for outcome in outcomes:
+        for how, count in outcome.applications_ended.items():
+            ended[how] = ended.get(how, 0) + count
+    lines = [
+        "# Recruiter: simulation results",
+        "",
+        f"Run on {date.today():%d %b %Y}: {runs} simulated agencies (seeds {first_seed} to "
+        f"{first_seed + runs - 1}), each with {APPLICANTS} simulated applicants"
+        + (" and a simulated owner shortlisting and closing some of them" if owner else "")
+        + f", three workers, in {seconds:.0f} seconds.",
+        "",
+        "Everything here is simulated. The applicants are made up and their habits are drawn",
+        "from a seed: their five facts, how they answer, whether they send an identity number",
+        "nobody asked for, and whether they stop part-way. Each simulated message carries",
+        "what it means, so no reader, keyword or model, read anything: these numbers measure",
+        "the steps the recruiter takes, not how well it reads. How well answers are read and",
+        "marked is measured on written answers, in `recruiter-marks.md`.",
+        "",
+        "A finished interview's two \"what would you do if\" answers are held against the",
+        "agency's checklist by keyword matching, with no model call (spec 009). The simulated",
+        "applicants say one of a few fixed sentences, so the marks below say that the marking",
+        "ran for every one of them, not that it marks well.",
+        "",
+        "| Measure | Result |",
+        "|---|---|",
+        f"| Runs that broke a rule (I1 to I6, I8 to I21) | {len(broken)} of {runs} |",
+        f"| Applicants who wrote in | {sum(ended.values()) - ended.get('Never wrote', 0)} |",
+        f"| Applications opened | {total('applications')} |",
+        "| Messages an identity number was taken out of before anything was saved | "
+        f"{total('ids_replaced')} |",
+        f"| Questions asked a second time | {total('asked_twice')} |",
+        f"| ... and saved as \"not answered\" after the second | {total('questions_given_up')} |",
+        "| Applicants who answer every question, the second time if not the first | "
+        f"{could} |",
+        "| ... and of those, interviews that finished with exactly the five facts they meant | "
+        f"{finished} ({finished / could:.1%}) |" if could else "| ... finished | n/a |",
+        "| Messages such an applicant sent to finish: median, fewest, most | "
+        f"{statistics.median(took):.0f}, {took[0]}, {took[-1]} |" if took
+        else "| Messages to finish | n/a |",
+        "| Finished interviews, and how many of them were held against the checklist | "
+        f"{total('interviews_finished')}, {total('interviews_marked')} |",
+        "| Marks made for an answered situation, and how many of them were \"found\" | "
+        f"{total('marks_made')}, {total('marks_found')} |",
+        f"| Model calls made to mark | {total('marker_calls')} |",
+        "",
+        "How each application stood at the end of the run:",
+        "",
+        "| Ended as | Applicants |",
+        "|---|---|",
+    ]
+    names = {"Ready for you": "Interview finished, waiting for the owner",
+             "Interviewing": "Still being interviewed (the applicant stopped answering)",
+             "Shortlisted": "Shortlisted by the owner", "Closed": "Closed by the owner"}
+    for how, count in sorted(ended.items(), key=lambda item: (-item[1], item[0])):
+        lines.append(f"| {names.get(how, how)} | {count} |")
+    lines.append("")
+    if broken:
+        lines += ["## Runs that broke a rule", ""]
+        lines += [f"- seed {o.seed}: {'; '.join(o.violations)}" for o in broken[:50]]
+        lines.append("")
+    return lines
+
+
 async def main(runs: int, first_seed: int, parallel: int, owner: bool = False,
-               front_desk: bool = False) -> None:
+               front_desk: bool = False, recruiter: bool = False) -> None:
     db = Database(Settings().database_url)
     gate = asyncio.Semaphore(parallel)
     started = time.perf_counter()
@@ -120,13 +201,24 @@ async def main(runs: int, first_seed: int, parallel: int, owner: bool = False,
     async def one(seed: int) -> Outcome:
         async with gate:
             return await run_scenario(db, seed, owner=owner,
-                                      workers=3 if owner or front_desk else 1,
-                                      families=FAMILIES if front_desk else 0)
+                                      workers=3 if owner or front_desk or recruiter else 1,
+                                      families=FAMILIES if front_desk else 0,
+                                      applicants=APPLICANTS if recruiter else 0)
 
     outcomes = await asyncio.gather(*(one(first_seed + n) for n in range(runs)))
     await db.dispose()
     seconds = time.perf_counter() - started
 
+    if recruiter:
+        lines = recruiter_report(outcomes, runs, first_seed, seconds, owner)
+        print("\n".join(lines))
+        if owner or front_desk:
+            print("Not written to the results file: the published figures are the "
+                  "recruiter's alone.")
+        else:
+            RECRUITER.parent.mkdir(parents=True, exist_ok=True)
+            RECRUITER.write_text("\n".join(lines))
+        return
     if front_desk:
         lines = front_desk_report(outcomes, runs, first_seed, seconds, owner)
         print("\n".join(lines))
@@ -213,5 +305,8 @@ if __name__ == "__main__":
                         help="add a simulated owner; prints, and leaves the results file alone")
     parser.add_argument("--front-desk", action="store_true",
                         help="add simulated families; writes docs/results/front-desk.md")
+    parser.add_argument("--recruiter", action="store_true",
+                        help="add simulated applicants; writes docs/results/recruiter.md")
     args = parser.parse_args()
-    asyncio.run(main(args.runs, args.first_seed, args.parallel, args.owner, args.front_desk))
+    asyncio.run(main(args.runs, args.first_seed, args.parallel, args.owner, args.front_desk,
+                     args.recruiter))

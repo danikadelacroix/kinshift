@@ -14,22 +14,53 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from kinshift import tenants
+from kinshift import llm, tenants
 from kinshift.db import Database
 
 ROOT = Path(__file__).resolve().parent.parent
 START = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
 
 # The owner's key lives in `.env` on the laptop, and `Settings()` reads that
-# file. A value in the environment wins over the file, so these four empty ones
+# file. A value in the environment wins over the file, so these five empty ones
 # mean no test can reach a model, or spend money, whatever the file holds. A
 # test that wants a model passes its own values to `Settings(...)`.
-for _name in ("API_KEY", "MODEL", "WRITER_MODEL", "BASE_URL"):
+for _name in ("API_KEY", "MODEL", "WRITER_MODEL", "MARKER_MODEL", "BASE_URL"):
     os.environ[f"KINSHIFT_LLM_{_name}"] = ""
+
+
+class NoProvider:
+    """What a test gets in place of the provider's client when it builds a
+    model without passing a stand-in: every call fails here, on this machine,
+    and is remembered."""
+
+    reached: list[str] = []
+
+    def __init__(self) -> None:
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **request):
+        NoProvider.reached.append(str(request.get("model")))
+        raise AssertionError("A test reached for a real model. Give it a stand-in client, "
+                             "reader, writer or marker.")
+
+
+@pytest.fixture(autouse=True)
+def no_test_can_reach_a_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The second lock on the same door. The empty settings above stop a test
+    that builds `Settings()`. This stops one that passes a made-up key of its
+    own (found 24 Dec 2026: a test with such a key began to build a real
+    client the day a model started to read applicants). A call a job swallows
+    and tries again is still seen here, when the test ends."""
+    NoProvider.reached.clear()
+    monkeypatch.setattr(llm, "client_for", lambda *args, **kwargs: NoProvider())
+    yield
+    reached, NoProvider.reached = list(NoProvider.reached), []
+    assert not reached, f"This test reached for a real model {len(reached)} time(s)."
 
 
 def _free_port() -> int:

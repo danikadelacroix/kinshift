@@ -7,6 +7,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
@@ -17,11 +18,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from kinshift import (
+    applications,
     console,
     enquiries,
     events,
     gateway,
     handlers,
+    marks,
     owner,
     sandbox,
     shift_monitor,
@@ -32,7 +35,14 @@ from kinshift import (
 from kinshift.config import Settings
 from kinshift.db import Database, from_json
 from kinshift.drafts import Writer, writer_from_settings
-from kinshift.llm import DeskReader, Reader, desk_reader_from_settings, reader_from_settings
+from kinshift.llm import (
+    ApplicantReader,
+    DeskReader,
+    Reader,
+    applicant_reader_from_settings,
+    desk_reader_from_settings,
+    reader_from_settings,
+)
 from kinshift.worker import Worker
 
 COOKIE = "kinshift_sandbox"
@@ -59,6 +69,7 @@ class Assignment(BaseModel):
 def create_app(
     db: Database | None = None, settings: Settings | None = None, reader: Reader | None = None,
     desk: DeskReader | None = None, writer: Writer | None = None,
+    marker: marks.Marker | None = None, recruit: ApplicantReader | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     db = db or Database(settings.database_url)
@@ -68,13 +79,26 @@ def create_app(
     # One count of the day's model calls for the whole process, shared by the
     # reader and the writer (spec 006, section 3.5).
     budget = spend.Budget(daily_cap=settings.llm_daily_call_cap)
+    # With a key a model reads an applicant's five facts (spec 009, section
+    # 3.7); the two "what would you do if" answers are never read by one.
+    recruit = recruit or applicant_reader_from_settings(settings)
+    # Who holds a finished interview against the checklist: keyword matching
+    # unless a marker is given (spec 009). A key alone turns no marker on.
+    marker = marker or marks.marker_from_settings(settings)
+    marked_by = marks.MODEL if marker is not None else marks.KEYWORDS
+    read_by = marks.MODEL if recruit.uses_model else marks.KEYWORDS
     # What the pages are told, and all they are told: no provider, no model.
     reading = {"reader": "model" if reader.uses_model or desk.uses_model else "keywords",
-               "writer": "model" if writer is not None else "fixed"}
+               "writer": "model" if writer is not None else "fixed",
+               "applicant_reader": read_by,
+               "marker": marked_by,
+               # For the page where a visitor writes as an applicant (rule 51).
+               "applicant_notice": marks.notice(marked_by, read_by)}
     # What each background job does, with this app's readers, writer and caps.
     # Built once and kept on the app, so a worker anywhere runs the same jobs.
     built = handlers.build(reader, desk, writer, budget=budget,
-                           writer_timeout=settings.llm_writer_timeout_seconds)
+                           writer_timeout=settings.llm_writer_timeout_seconds,
+                           recruit=recruit, marker=marker)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -412,6 +436,64 @@ def create_app(
     @app.post("/api/enquiries/{enquiry_id}/lost")
     async def enquiry_lost(tenant_id: Tenant, enquiry_id: UUID) -> dict:
         return await close_enquiry(tenant_id, enquiry_id, "lost")
+
+    # --- the recruiter (spec 008, section 3.11) --------------------------------
+    #
+    # No screen is built for this yet. These give one everything it needs: it
+    # would format nothing and decide nothing.
+
+    @app.post("/api/recruiter/applicants", status_code=201)
+    async def new_applicant(tenant_id: Tenant) -> dict:
+        """Someone who wants to work as a caregiver, for the visitor to write
+        as. Their chat then uses the same endpoints as everyone else's."""
+        async with db.transaction(tenant_id) as conn:
+            try:
+                person = await applications.new_applicant(conn, tenant_id, made_by="visitor")
+            except applications.TooMany:
+                raise HTTPException(429, "This sandbox already has its "
+                                         f"{applications.MAX_VISITOR_APPLICANTS} applicants. "
+                                         "Write as one of them.") from None
+        return {"id": str(person.id), "name": person.name}
+
+    @app.get("/api/applications")
+    async def list_applications(
+        tenant_id: Tenant,
+        stage: Literal["interviewing", "ready", "shortlisted", "closed"] | None = None,
+    ) -> list[dict]:
+        async with db.transaction(tenant_id) as conn:
+            return await console.list_applications(conn, tenant_id, stage,
+                                                   model=marker is not None)
+
+    @app.get("/api/applications/{application_id}")
+    async def one_application(tenant_id: Tenant, application_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.application_in_full(conn, tenant_id, application_id,
+                                                         model=marker is not None)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+
+    async def decide_application(tenant_id: UUID, application_id: UUID,
+                                 action: Callable[..., Awaitable[None]]) -> dict:
+        await owner_does(tenant_id, action, application_id)
+        async with db.transaction(tenant_id) as conn:
+            return await console.one_application(conn, tenant_id, application_id,
+                                                 model=marker is not None)
+
+    @app.post("/api/applications/{application_id}/shortlist")
+    async def shortlist_application(tenant_id: Tenant, application_id: UUID) -> dict:
+        return await decide_application(tenant_id, application_id, owner.shortlist)
+
+    @app.post("/api/applications/{application_id}/close")
+    async def close_application(tenant_id: Tenant, application_id: UUID) -> dict:
+        return await decide_application(tenant_id, application_id, owner.close_application)
+
+    @app.post("/api/applications/{application_id}/check-again")
+    async def check_application_again(tenant_id: Tenant, application_id: UUID) -> dict:
+        """Ask for the two answers to be held against the checklist again
+        (spec 009, section 3.6). It decides nothing about the applicant."""
+        return await decide_application(
+            tenant_id, application_id, partial(owner.check_again, model=marker is not None))
 
     @app.get("/api/shifts")
     async def shifts(tenant_id: Tenant) -> list[dict]:

@@ -221,7 +221,10 @@ def says(who: Habits, turn: int, *, today: date, first_day: date, kind: str | No
             return HOURS_SAID[who.hours][language], {"details": {"hours": who.hours}}
         if detail == "area":
             place = who.area or ELSEWHERE[language]
-            return AREA_SAID[language].format(area=place), {"area": who.area or "elsewhere"}
+            # A place nobody serves is carried as it was said: code looks for
+            # it in the message before it believes "elsewhere" (spec 007).
+            meant = {"area": who.area} if who.area else {"area": "elsewhere", "place": place}
+            return AREA_SAID[language].format(area=place), meant
         if detail == "start":
             return start(who.start_days)
         if detail == "who":
@@ -256,8 +259,8 @@ def says(who: Habits, turn: int, *, today: date, first_day: date, kind: str | No
             parts = [fragment(detail) for detail in ("who", "hours", "start", "area")]
             details = {key: value for _, meant in parts
                        for key, value in meant.get("details", {}).items()}
-            return [message(", ".join(words for words, _ in parts), details=details,
-                            area=parts[-1][1]["area"])]
+            where = {key: value for key, value in parts[-1][1].items() if key != "details"}
+            return [message(", ".join(words for words, _ in parts), details=details, **where)]
         if who.style == "pairs":
             return [answer("who"), answer("hours")]
         return [message(HELLO[language])]
@@ -276,9 +279,11 @@ def says(who: Habits, turn: int, *, today: date, first_day: date, kind: str | No
     return []
 
 
-def meaning(meant: Sequence[Mapping[str, Any]], context: dict[str, Any]) -> EnquiryForm:
+def meaning(meant: Sequence[Mapping[str, Any]], context: dict[str, Any],
+            bodies: list[str]) -> EnquiryForm:
     """What a batch of simulated messages means, as a checked form. It is held
-    to the same rule as a reader's answer: only values code knows are kept."""
+    to the same rule as a reader's answer: only values code knows are kept,
+    and a place nobody serves has to be in the messages themselves."""
     areas = context.get("areas", [])
     form: dict[str, Any] = {}
     flags: list[Any] = []
@@ -289,11 +294,12 @@ def meaning(meant: Sequence[Mapping[str, Any]], context: dict[str, Any]) -> Enqu
         if area is not None:
             # A reader gives an area as its number on the list it was shown.
             form["area"] = areas.index(area) + 1 if area in areas else "elsewhere"
+            form["place"] = one.get("place")
         if one.get("time") is not None:
             form["time"] = one["time"]
         flags += one.get("flags") if isinstance(one.get("flags"), list) else []
         form["language"] = one.get("language")
-    return check_form({**form, "flags": flags}, context)
+    return check_form({**form, "flags": flags}, context, bodies)
 
 
 def told(meant: Sequence[Mapping[str, Any]]) -> dict[str, str]:

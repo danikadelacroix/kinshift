@@ -103,18 +103,63 @@ async def on_case_opened(conn: AsyncConnection, tenant_id: UUID, case_id: UUID, 
             await press("done", wait)
 
 
+async def on_application(conn: AsyncConnection, tenant_id: UUID, application_id: UUID,
+                         person_id: UUID, when: str) -> None:
+    """Decide, once, what this owner will do about an application (spec 008,
+    section 3.9): when it is "opened", and again when its interview is
+    "finished". A few are closed while the applicant is still answering, so a
+    message of theirs and the owner's press can land at the same instant; of
+    the finished ones most are shortlisted or closed, some with both buttons
+    pressed at once."""
+    settings = await tenants.settings(conn, tenant_id)
+    if not settings.get("sim_owner"):
+        return
+    seed = settings.get("sim_seed", 0)
+    key = f"application:{await person_key(conn, person_id)}:{when}"
+    pick = roll(seed, key, "owner")
+    wait = MINUTE * (1 + int(29 * roll(seed, key, "owner-when")))
+
+    async def press(do: str) -> None:
+        await jobs.enqueue(
+            conn, tenant_id, "sim_owner",
+            {"do": do, "application_id": str(application_id), "key": key,
+             "person_id": str(person_id)},
+            delay_seconds=wait,
+        )
+
+    if when == "opened":
+        if pick < 0.12:
+            await press("close-application")
+        elif pick < 0.18:
+            await press("shortlist")  # liked them before the interview was over
+        return
+    first, second = (("shortlist", "close-application") if pick < 0.45 else
+                     ("close-application", "shortlist") if pick < 0.75 else (None, None))
+    if first is None:
+        return  # this one the owner never gets to
+    await press(first)
+    if roll(seed, key, "owner-twice") < 0.35:
+        await press(second)
+
+
 async def act(conn: AsyncConnection, job: Job) -> None:
     """One press of one button. A refusal is the system working (rule 16): it
     is noted, and nothing else has changed."""
     do, tenant_id = job.payload["do"], job.tenant_id
-    case_id = UUID(job.payload["case_id"])
+    case_id = UUID(job.payload["case_id"]) if job.payload.get("case_id") else None
+    application_id = (UUID(job.payload["application_id"])
+                      if job.payload.get("application_id") else None)
     person_id = UUID(job.payload["person_id"]) if job.payload.get("person_id") else None
     key = job.payload["key"]
     try:
         # A savepoint, so that a refusal undoes whatever the action had begun
         # (and lets go of its locks) while this job itself still finishes.
         async with conn.begin_nested():
-            if do == "search-again":
+            if do == "shortlist":
+                await owner.shortlist(conn, tenant_id, application_id)
+            elif do == "close-application":
+                await owner.close_application(conn, tenant_id, application_id)
+            elif do == "search-again":
                 await owner.search_again(conn, tenant_id, case_id)
             elif do == "assign":
                 await owner.assign(conn, tenant_id, case_id,
@@ -139,9 +184,10 @@ async def act(conn: AsyncConnection, job: Job) -> None:
             else:
                 raise LookupError(f"the simulated owner does not know how to {do!r}")
     except owner.Refused as refused:
+        about = ("case", case_id) if case_id else ("application", application_id)
         await events.record(
-            conn, tenant_id, "sim.owner_refused", subject_type="case", subject_id=str(case_id),
-            reason=str(refused), data={"do": do},
+            conn, tenant_id, "sim.owner_refused", subject_type=about[0],
+            subject_id=str(about[1]), reason=str(refused), data={"do": do},
         )
 
 

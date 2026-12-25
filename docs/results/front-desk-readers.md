@@ -12,6 +12,8 @@ A detail that is missed costs one more question. A detail read wrongly, or read 
 
 A reader is shown what the enquiry already holds. A detail it gives that only says that back is counted in the last column and not as a mistake: the front desk saves only what is new, so it changes nothing.
 
+"We do not serve your area" needs the place. A reader that says "somewhere else" must give the place as the family wrote it, and code looks for it in their message. When it is not there the area counts as missed, the front desk asks for it, and the message is listed under that reader.
+
 ### keywords (no model)
 
 Every field right in 49 of 61 messages.
@@ -34,14 +36,16 @@ Wrong, or read where nothing was said (the costly kind):
 - "rat ko chahiye bhai, sector 56": who read as `other`, a careful person would put nothing.
 - "sirf raat ke 12 ghante, din mein hum khud hain": who read as `self`, a careful person would put nothing.
 
+Never said "somewhere else" without the place being in the family's words.
+
 ### openai/gpt-oss-20b
 
-Every field right in 55 of 61 messages.
+Every field right in 53 of 61 messages.
 
 | Field | Said | Right | Missed | Wrong | Read where nothing was said | Said back what was known |
 |---|---|---|---|---|---|---|
 | Hours | 20 | 20 | 0 | 0 | 0 | 26 |
-| Area | 16 | 16 | 0 | 0 | 2 | 19 |
+| Area | 16 | 13 | 3 | 0 | 0 | 19 |
 | Start date | 14 | 11 | 2 | 1 | 1 | 14 |
 | Who it is for | 20 | 20 | 0 | 0 | 0 | 8 |
 | Preference | 6 | 6 | 0 | 0 | 1 | 0 |
@@ -51,11 +55,17 @@ Every field right in 55 of 61 messages.
 
 Wrong, or read where nothing was said (the costly kind):
 
-- "Office jaata hoon to subah 8 se shaam 8 tak koi chahiye papa ke paas": area read as `elsewhere`, a careful person would put nothing.
 - "Office jaata hoon to subah 8 se shaam 8 tak koi chahiye papa ke paas": start read as `2026-01-05`, a careful person would put nothing.
 - "Hi, I need a night caregiver for my father in Sector 45 starting tomorrow": preference read as `any`, a careful person would put nothing.
 - "From next Monday": start read as `2026-01-08`, a careful person would put `2026-01-12`.
-- "माँ के लिए दिन में कोई चाहिए": area read as `elsewhere`, a careful person would put nothing.
+
+Said "somewhere else" 5 times with no such place in the family's words. Code did not believe it, so the front desk asked for the area and turned nobody away:
+
+- "Noida mein"
+- "Office jaata hoon to subah 8 se shaam 8 tak koi chahiye papa ke paas"
+- "Dwarka, Delhi"
+- "माँ के लिए दिन में कोई चाहिए"
+- "नोएडा में"
 
 ## Hostile: 42 messages
 

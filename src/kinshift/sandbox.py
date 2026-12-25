@@ -4,7 +4,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from kinshift import events, front_desk, jobs, seed, shift_monitor, tenants
+from kinshift import events, front_desk, jobs, recruiter, seed, shift_monitor, tenants
 from kinshift.config import Settings
 from kinshift.db import Database, set_tenant
 
@@ -35,6 +35,8 @@ async def create(db: Database, settings: Settings) -> tuple[UUID, str]:
                 "sim_reliable": True,
                 # The front desk's facts (spec 005, section 3.5): invented.
                 **front_desk.DEMO_FACTS,
+                # What the recruiter asks an applicant about (spec 008, section 3.2).
+                **recruiter.DEMO_FACTS,
                 # Half an hour's notice on a clock this fast would be gone
                 # before a visitor had typed "1". Three real minutes instead.
                 "callback_lead_seconds": max(

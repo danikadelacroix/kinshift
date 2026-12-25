@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     # A different model for wording replies; empty means the reader's model.
     llm_writer_model: str = ""
+    # The model that holds an applicant's two answers against the checklist
+    # (spec 009). Empty means keyword matching marks, whatever else is set: a
+    # model marks only once its published numbers say it may (section 3.8).
+    llm_marker_model: str = ""
     # A reply waits this many real seconds for its draft, then the fixed
     # sentence goes (spec 006, rule 30).
     llm_writer_timeout_seconds: float = 8.0

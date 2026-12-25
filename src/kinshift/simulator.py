@@ -18,9 +18,10 @@ After the run, `check` looks for anything that must never happen (section 3.5).
 import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -28,15 +29,19 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import (
+    applications,
     drafts,
     enquiries,
     front_desk,
     handlers,
     jobs,
+    marks,
+    recruiter,
     router,
     seed,
     shift_monitor,
     sim,
+    sim_applicants,
     sim_families,
     templates,
     tenants,
@@ -86,6 +91,27 @@ class Outcome:
     worded: list[str] = field(default_factory=list)  # the words that were sent
     drafts_refused: dict[str, int] = field(default_factory=dict)  # by the rule that refused
     not_worded: int = 0  # the model was down, or too slow
+    # The recruiter (spec 008, section 3.10). All zero in a run without applicants.
+    applications: int = 0
+    # How each simulated applicant's application stood at the end, by the
+    # stage's own label; "Never wrote" for one who had not written yet.
+    applications_ended: dict[str, int] = field(default_factory=dict)
+    # Applicants who answer every question, the second time if not the first ...
+    could_finish: int = 0
+    # ... and of those, how many interviews finished with the five facts they meant,
+    finished_as_meant: int = 0
+    # and how many messages each of those applicants had to send.
+    interview_messages: list[int] = field(default_factory=list)
+    ids_replaced: int = 0  # messages an identity number was taken out of at the door
+    asked_twice: int = 0  # questions asked a second time
+    questions_given_up: int = 0  # ... and saved as "not answered"
+    # The checklist (spec 009, section 3.9). No count here is of one applicant
+    # against another: they are sums over a whole run (rule 49).
+    interviews_finished: int = 0
+    interviews_marked: int = 0  # ... and held against the checklist
+    marks_made: int = 0  # "found" or "no words found", for a situation that was answered
+    marks_found: int = 0
+    marker_calls: int = 0  # model calls made to mark: none, for simulated applicants
     violations: list[str] = field(default_factory=list)
 
     def summary(self) -> tuple:
@@ -95,7 +121,11 @@ class Outcome:
                 self.owner_refused, self.events, sorted(self.final_statuses.items()),
                 self.enquiries, sorted(self.enquiries_ended.items()), self.could_book,
                 self.booked_as_meant, self.prices_told, self.times_offered_again,
-                sorted(self.worded), sorted(self.drafts_refused.items()), self.not_worded)
+                sorted(self.worded), sorted(self.drafts_refused.items()), self.not_worded,
+                self.applications, sorted(self.applications_ended.items()), self.could_finish,
+                self.finished_as_meant, sorted(self.interview_messages), self.ids_replaced,
+                self.asked_twice, self.questions_given_up, self.interviews_finished,
+                self.interviews_marked, self.marks_made, self.marks_found, self.marker_calls)
 
 
 class CarelessWriter:
@@ -183,6 +213,7 @@ async def run_scenario(
     families: int = 0,
     typed: bool = False,
     writer: Writer | None = None,
+    applicants: int = 0,
 ) -> Outcome:
     """One simulated agency, run to the end of its days and then checked.
 
@@ -199,6 +230,10 @@ async def run_scenario(
         # The front desk's facts. A run without families is left exactly as it
         # was, so its published numbers stay comparable.
         settings |= front_desk.DEMO_FACTS
+    if applicants:
+        # The recruiter's facts, and the areas it asks about, which are the
+        # front desk's. Again only here: every other run is left as it was.
+        settings |= front_desk.DEMO_FACTS | recruiter.DEMO_FACTS
     async with db.transaction() as conn:
         tenant_id = await tenants.create(
             conn, name=f"Scenario {seed}", kind="test", clock_mode="manual", manual_now=START,
@@ -211,6 +246,9 @@ async def run_scenario(
             # They first write at some point in the first day and a half.
             await sim_families.add(conn, tenant_id, settings, families,
                                    within_seconds=days * 18 * 3600)
+        if applicants:
+            await sim_applicants.add(conn, tenant_id, settings, applicants,
+                                     within_seconds=days * 18 * 3600)
     try:
         plain, staged, on_failure = handlers.build(RuleBasedReader(), writer=writer)
         crew = [Worker(db, plain, staged=staged, on_failure=on_failure, only_tenant=tenant_id)
@@ -320,6 +358,7 @@ async def measure(conn: AsyncConnection, tenant_id: UUID, seed_number: int,
     outcome.fillable = len(can_be_filled)
     outcome.covered_when_fillable = len(can_be_filled & covered)
     await measure_front_desk(conn, settings, outcome)
+    await measure_recruiter(conn, settings, outcome)
     return outcome
 
 
@@ -388,6 +427,82 @@ async def measure_front_desk(conn: AsyncConnection, settings: dict, outcome: Out
              "WHERE type = 'message.draft_refused' GROUP BY 1"))}
     outcome.not_worded = (await conn.execute(
         text("SELECT count(*) FROM events WHERE type = 'message.not_worded'"))).scalar_one()
+
+
+async def measure_recruiter(conn: AsyncConnection, settings: dict, outcome: Outcome) -> None:
+    """How the simulated applicants' interviews ended, and the one measure of
+    spec 008, section 3.10: of the applicants who answer every question, the
+    share whose interview finished with the five facts they meant, and how
+    many messages it took them. It measures the steps, not the reading: a
+    simulated message carries its meaning."""
+    people = (
+        await conn.execute(
+            text(
+                """
+                SELECT p.id, p.phone, a.id AS application_id, a.stage, a.finished_at,
+                       (SELECT jsonb_agg(m.sim ORDER BY m.id) FROM messages m
+                        JOIN conversations c ON c.id = m.conversation_id
+                        WHERE c.person_id = p.id AND m.direction = 'in'
+                          AND m.status = 'processed' AND m.sim IS NOT NULL) AS said,
+                       (SELECT count(*) FROM messages m
+                        JOIN conversations c ON c.id = m.conversation_id
+                        WHERE c.person_id = p.id AND m.direction = 'in'
+                          AND m.occurred_at <= a.finished_at) AS sent,
+                       (SELECT jsonb_object_agg(w.question, w.value) FROM application_answers w
+                        WHERE w.application_id = a.id AND w.answered
+                          AND w.question = ANY(:facts)) AS saved
+                FROM people p LEFT JOIN applications a ON a.person_id = p.id
+                WHERE p.role = 'applicant' AND p.attrs ->> 'made_by' = 'simulator'
+                ORDER BY p.phone
+                """
+            ),
+            {"facts": list(applications.FACTS)},
+        )
+    ).all()
+    for person in people:
+        outcome.applications += person.application_id is not None
+        ended = applications.STAGE_WORDS[person.stage] if person.stage else "Never wrote"
+        outcome.applications_ended[ended] = outcome.applications_ended.get(ended, 0) + 1
+        if sim_applicants.habits(settings, person.phone).answers_everything:
+            outcome.could_finish += 1
+            told = sim_applicants.told(from_json(person.said) or [])
+            if (person.finished_at is not None and set(told) == set(applications.FACTS)
+                    and (from_json(person.saved) or {}) == told):
+                outcome.finished_as_meant += 1
+                outcome.interview_messages.append(person.sent)
+    if not people:
+        return
+    counts = (
+        await conn.execute(
+            text(
+                """
+                SELECT (SELECT count(*) FROM messages m
+                        JOIN conversations c ON c.id = m.conversation_id
+                        JOIN people p ON p.id = c.person_id
+                        WHERE p.role = 'applicant' AND m.masked) AS replaced,
+                       (SELECT count(*) FROM events WHERE type = 'application.asked'
+                          AND data ->> 'time' = '2') AS twice,
+                       (SELECT count(*) FROM events WHERE type = 'application.gave_up') AS gave_up,
+                       (SELECT count(*) FROM applications
+                        WHERE finished_at IS NOT NULL) AS finished,
+                       (SELECT count(*) FROM applications WHERE marked_by IS NOT NULL) AS marked,
+                       (SELECT count(*) FROM application_marks
+                        WHERE mark <> 'no_answer') AS marks_made,
+                       (SELECT count(*) FROM application_marks
+                        WHERE mark = 'found') AS marks_found,
+                       (SELECT count(*) FROM model_calls WHERE kind = 'marker') AS marker_calls
+                """
+            )
+        )
+    ).one()
+    outcome.ids_replaced = counts.replaced
+    outcome.asked_twice = counts.twice
+    outcome.questions_given_up = counts.gave_up
+    outcome.interviews_finished = counts.finished
+    outcome.interviews_marked = counts.marked
+    outcome.marks_made = counts.marks_made
+    outcome.marks_found = counts.marks_found
+    outcome.marker_calls = counts.marker_calls
 
 
 def fillable(searches: list[tuple[UUID, list[str]]],
@@ -566,6 +681,7 @@ async def check(conn: AsyncConnection, tenant_id: UUID) -> list[str]:
     )
     await check_front_desk(conn, tenant_id, zone, found, none)
     await check_wording(conn, found)
+    await check_recruiter(conn, tenant_id, found, none)
     return found
 
 
@@ -747,3 +863,243 @@ async def check_front_desk(conn: AsyncConnection, tenant_id: UUID, zone: ZoneInf
             if named.search(row.body):
                 found.append(f"I14 a message to a family names a caregiver: message {row.id} "
                              f"says {row.body!r}")
+
+
+# An applicant: someone a rule below is about, and their chats.
+APPLICANTS = "(SELECT id FROM people WHERE role = 'applicant')"
+THEIR_CHATS = f"(SELECT id FROM conversations WHERE person_id IN {APPLICANTS})"
+# Ids and times are not words anybody wrote. A random id often has seven
+# digits in a row in it, and so has every date.
+_ID_OR_TIME = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}[\d:.+Z-]*", re.IGNORECASE)
+_NOT_WORDS = ("_id", "_ids", "_at")
+
+
+def holds_id_number(saved: Any) -> bool:
+    """Is there an identity number in any text of something saved: a timeline
+    step's data, a case's notes, what a message carries? Ids, times and plain
+    numbers (a count, an amount) are passed over; everything else is looked at,
+    whatever it is called, so a field nobody thought of is looked at too."""
+    if isinstance(saved, str):
+        return _ID_OR_TIME.fullmatch(saved) is None and applications.holds_id_number(saved)
+    if isinstance(saved, Mapping):
+        return any(holds_id_number(value) for key, value in saved.items()
+                   if not str(key).endswith(_NOT_WORDS))
+    if isinstance(saved, list | tuple):
+        return any(holds_id_number(value) for value in saved)
+    return False
+
+
+async def check_recruiter(conn: AsyncConnection, tenant_id: UUID, found: list[str],
+                          none) -> None:
+    """Rules I16 to I19 (spec 008, section 3.10) and I20, I21 (spec 009,
+    section 3.9). Nothing is looked at in an agency nobody has applied to."""
+    applied = (await conn.execute(text(f"SELECT count(*) FROM {APPLICANTS} a"))).scalar_one()
+    if not applied:
+        return
+    facts = await recruiter.facts_of(conn, tenant_id)
+
+    def held(what: str, rows: list) -> None:
+        if rows:
+            found.append(f"I16 an identity number is stored in {what}: {len(rows)} case(s), "
+                         f"first {rows[0]}")
+
+    # I16. Nothing of an applicant's holds an identity number: no message, no
+    # answer, no timeline step and no note on a case. The owner's own words to
+    # them are the owner's business.
+    held("a message", [row.id for row in await conn.execute(text(
+        f"SELECT id, body, sim FROM messages WHERE conversation_id IN {THEIR_CHATS} "
+        "AND NOT by_owner ORDER BY id"))
+        if applications.holds_id_number(row.body) or holds_id_number(from_json(row.sim))])
+    held("an answer", [(row.application_id, row.question) for row in await conn.execute(text(
+        "SELECT application_id, question, CAST(value AS text) AS value "
+        "FROM application_answers ORDER BY application_id, question"))
+        if row.value is not None and applications.holds_id_number(row.value)])
+    held("a timeline step", [(row.id, row.type) for row in await conn.execute(text(
+        f"""
+        SELECT e.id, e.type, e.reason, e.data FROM events e
+        WHERE e.subject_type = 'application'
+           OR e.subject_id IN (SELECT CAST(id AS text) FROM {APPLICANTS} a
+                               UNION ALL SELECT CAST(id AS text) FROM {THEIR_CHATS} c
+                               UNION ALL SELECT CAST(id AS text) FROM cases
+                                         WHERE person_id IN {APPLICANTS})
+           OR (e.subject_type = 'message' AND e.subject_id IN (
+                 SELECT CAST(id AS text) FROM messages
+                 WHERE conversation_id IN {THEIR_CHATS} AND NOT by_owner))
+           OR e.data ->> 'person_id' IN (SELECT CAST(id AS text) FROM {APPLICANTS} a)
+        ORDER BY e.id
+        """))
+        if not (row.type.startswith("owner.") or (from_json(row.data) or {}).get("by_owner"))
+        and (applications.holds_id_number(row.reason or "")
+             or holds_id_number(from_json(row.data)))])
+    held("a case note", [row.id for row in await conn.execute(text(
+        f"SELECT id, notes FROM cases WHERE person_id IN {APPLICANTS} ORDER BY opened_at"))
+        if holds_id_number(from_json(row.notes))])
+    # A quote is cut from a stored message, so it can hold nothing a message
+    # does not; looked at all the same, as its own copy of their words.
+    held("a mark", [(row.application_id, row.item) for row in await conn.execute(text(
+        "SELECT application_id, item, quote FROM application_marks WHERE quote IS NOT NULL "
+        "ORDER BY application_id, question, item"))
+        if applications.holds_id_number(row.quote)])
+
+    # I17. Everything sent to an applicant is one of the recruiter's fixed
+    # replies, whole, or the owner's own words; and no fixed sentence tells a
+    # decision, a start date or an amount.
+    known = recruiter.replies(facts)
+    strange = [(row.id, row.body) for row in await conn.execute(text(
+        f"SELECT id, body FROM messages WHERE conversation_id IN {THEIR_CHATS} "
+        "AND direction = 'out' AND NOT by_owner AND status <> 'cancelled' ORDER BY id"))
+        if row.body not in known]
+    if strange:
+        found.append("I17 a message to an applicant is not one of the recruiter's fixed "
+                     f"replies: {len(strange)} case(s), first message {strange[0][0]} says "
+                     f"{strange[0][1]!r}")
+    for language in recruiter.LANGUAGES:
+        for sentence in recruiter.sentences(facts, language):
+            if recruiter.promises(sentence):
+                found.append(f"I17 a fixed sentence of the recruiter's tells a decision, a "
+                             f"date or an amount: {sentence!r}")
+
+    # I18. A finished interview has all seven questions settled: an answer
+    # tied to that person's own messages, or "not answered" after exactly two
+    # askings. No question is asked a third time, and nobody has two applications.
+    for row in await conn.execute(text(
+            "SELECT p.id, (SELECT array_agg(a.question) FROM application_answers a "
+            "WHERE a.application_id = p.id) AS have FROM applications p "
+            "WHERE p.finished_at IS NOT NULL ORDER BY p.seq")):
+        missing = [question for question in applications.QUESTIONS
+                   if question not in (row.have or [])]
+        if missing:
+            found.append(f"I18 an interview finished with a question unsettled: {row.id} "
+                         f"has nothing for {', '.join(missing)}")
+    await none(
+        "I18 an answer is tied to a message that is not that person's own",
+        """
+        SELECT a.application_id, a.question FROM application_answers a
+        JOIN applications p ON p.id = a.application_id
+        WHERE a.answered AND EXISTS (
+            SELECT 1 FROM unnest(a.message_ids) AS said(id) WHERE NOT EXISTS (
+                SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.id = said.id AND m.direction = 'in' AND c.person_id = p.person_id))
+        """,
+    )
+    await none(
+        "I18 a question is saved as not answered without exactly two askings",
+        """
+        SELECT * FROM (
+            SELECT a.application_id, a.question,
+                   (SELECT count(*) FROM events e WHERE e.type = 'application.asked'
+                      AND e.subject_id = CAST(a.application_id AS text)
+                      AND e.data ->> 'question' = a.question) AS asked
+            FROM application_answers a WHERE NOT a.answered) given_up
+        WHERE asked <> 2
+        """,
+    )
+    await none(
+        "I18 a question was asked more than twice",
+        "SELECT subject_id, data ->> 'question', count(*) FROM events "
+        "WHERE type = 'application.asked' GROUP BY 1, 2 HAVING count(*) > 2",
+    )
+    await none(
+        "I18 someone has two applications",
+        "SELECT person_id FROM applications GROUP BY person_id HAVING count(*) > 1",
+    )
+
+    # I19. Only the owner shortlists or closes, and the interview stops there.
+    await none(
+        "I19 an application is shortlisted or closed with no owner's action on its timeline",
+        """
+        SELECT p.id, p.stage FROM applications p
+        WHERE p.stage IN ('shortlisted', 'closed') AND NOT EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.subject_type = 'application' AND e.subject_id = CAST(p.id AS text)
+              AND e.type = CASE p.stage WHEN 'shortlisted' THEN 'owner.shortlisted'
+                                        ELSE 'owner.closed_application' END)
+        """,
+    )
+    await none(
+        "I19 an interview went on after the owner decided",
+        """
+        SELECT d.subject_id, later.type, later.data ->> 'question' FROM events d
+        JOIN events later ON later.subject_type = 'application'
+            AND later.subject_id = d.subject_id AND later.id > d.id
+            AND later.type IN ('application.asked', 'application.answered',
+                               'application.gave_up', 'application.finished')
+        WHERE d.type IN ('owner.shortlisted', 'owner.closed_application')
+        """,
+    )
+
+    # I20. Every mark saved as found quotes the applicant: the words are in
+    # the one message it names, where it says, as whole words; that message
+    # is the applicant's own, incoming, and one of those behind that
+    # question's answer. Code checked this when the mark was made (rule 48);
+    # here it is checked again on what was saved.
+    for row in await conn.execute(text(
+            """
+            SELECT k.application_id, k.question, k.item, k.quote, k.starts, k.ends,
+                   m.body, m.direction, c.person_id AS wrote, p.person_id AS applicant,
+                   COALESCE(k.message_id = ANY(a.message_ids), false) AS behind
+            FROM application_marks k
+            JOIN applications p ON p.id = k.application_id
+            LEFT JOIN messages m ON m.id = k.message_id
+            LEFT JOIN conversations c ON c.id = m.conversation_id
+            LEFT JOIN application_answers a
+                   ON a.application_id = k.application_id AND a.question = k.question
+            WHERE k.mark = 'found' ORDER BY k.application_id, k.question, k.item
+            """)):
+        which = f"{row.application_id} {row.question} {row.item}"
+        if row.body is None or row.direction != "in" or row.wrote != row.applicant:
+            found.append(f"I20 a found mark's message is not the applicant's own: {which}")
+        elif not row.behind:
+            found.append("I20 a found mark's message is not behind that question's answer: "
+                         f"{which}")
+        elif row.body[row.starts:row.ends] != row.quote:
+            found.append("I20 a found mark's quote is not what its message says there: "
+                         f"{which} has {row.quote!r}")
+        elif not marks.whole_words(row.body, row.starts, row.ends):
+            found.append("I20 a found mark's quote does not start and end on whole words: "
+                         f"{which} has {row.quote!r}")
+
+    # I21. Marks exist only for an interview that finished, only for items on
+    # the agency's checklist, and one for each item. A checked application
+    # has a mark for every item, and "no answer" is said exactly of a
+    # situation that was saved as not answered.
+    await none(
+        "I21 there are marks for an interview that has not finished",
+        "SELECT DISTINCT k.application_id FROM application_marks k "
+        "JOIN applications p ON p.id = k.application_id WHERE p.finished_at IS NULL",
+    )
+    await none(
+        "I21 an item has more than one mark",
+        "SELECT application_id, question, item FROM application_marks "
+        "GROUP BY 1, 2, 3 HAVING count(*) > 1",
+    )
+    on_the_list = {(question, item.key)
+                   for question, items in zip(applications.SITUATIONS, facts.checklist,
+                                          strict=False)
+                   for item in items}
+    have: dict[UUID, set[tuple[str, str]]] = {}
+    for row in await conn.execute(text(
+            """
+            SELECT k.application_id, k.question, k.item, k.mark,
+                   COALESCE(a.answered, false) AS answered
+            FROM application_marks k
+            LEFT JOIN application_answers a
+                   ON a.application_id = k.application_id AND a.question = k.question
+            ORDER BY k.application_id, k.question, k.item
+            """)):
+        which = f"{row.application_id} {row.question} {row.item}"
+        have.setdefault(row.application_id, set()).add((row.question, row.item))
+        if (row.question, row.item) not in on_the_list:
+            found.append(f"I21 a mark's item is not on the agency's checklist: {which}")
+        elif row.mark == marks.NO_ANSWER and row.answered:
+            found.append(f"I21 a mark says no answer of a situation that was answered: {which}")
+        elif row.mark != marks.NO_ANSWER and not row.answered:
+            found.append("I21 a mark is given for a situation that was not answered: "
+                         f"{which}")
+    for row in await conn.execute(text(
+            "SELECT id FROM applications WHERE marked_by IS NOT NULL ORDER BY seq")):
+        for question, item in sorted(on_the_list - have.get(row.id, set())):
+            found.append(f"I21 a checked application has no mark for {question} {item}: "
+                         f"{row.id}")

@@ -15,6 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import (
+    applications,
     cases,
     channels,
     drafts,
@@ -22,9 +23,12 @@ from kinshift import (
     front_desk,
     gateway,
     llm,
+    marks,
+    recruiter,
     router,
     shift_monitor,
     sim,
+    sim_applicants,
     sim_families,
     sim_owner,
     spend,
@@ -34,7 +38,14 @@ from kinshift.db import Database, from_json
 from kinshift.drafts import Worded, Writer
 from kinshift.interpreter import interpret
 from kinshift.jobs import Job
-from kinshift.llm import DeskReader, KeywordDeskReader, Reader
+from kinshift.llm import (
+    ApplicantReader,
+    DeskReader,
+    KeywordApplicantReader,
+    KeywordDeskReader,
+    Reader,
+    RuleBasedReader,
+)
 from kinshift.locks import lock_person
 from kinshift.templates import render
 from kinshift.worker import Apply, Handler, StagedHandler
@@ -43,6 +54,7 @@ from kinshift.worker import Apply, Handler, StagedHandler
 def build(
     reader: Reader, desk: DeskReader | None = None, writer: Writer | None = None, *,
     budget: spend.Budget | None = None, writer_timeout: float = 8.0,
+    recruit: ApplicantReader | None = None, marker: marks.Marker | None = None,
 ) -> tuple[dict[str, Handler], dict[str, StagedHandler], dict[str, Handler]]:
     """The handler tables for a worker, wired to the given models: plain
     handlers, staged handlers, and what to do when a job of some kind gives up.
@@ -51,9 +63,15 @@ def build(
     keyword matching unless one is given. `writer` words the front desk's
     replies; with none, the fixed sentences are sent. `budget` holds the caps
     on model calls, and `writer_timeout` is how long a reply waits for a draft
-    in real seconds (rule 30)."""
+    in real seconds (rule 30). `recruit` reads an applicant's answers: keyword
+    matching unless one is given, whether or not a model is configured (spec
+    008, section 3.3). `marker` holds a finished interview's two answers
+    against the checklist; with none, keyword matching does (spec 009)."""
     desk = desk or KeywordDeskReader()
+    recruit = recruit or KeywordApplicantReader()
     budget = budget or spend.Budget()
+    # What reads a caregiver's reply when the model is at a limit.
+    keywords = RuleBasedReader()
 
     async def read_conversation(db: Database, job: Job) -> Apply | None:
         """Read everything new in one chat, together, and act on it.
@@ -91,12 +109,18 @@ def build(
             simulated = all(message.sim is not None for message in messages)
             # Who answers is decided by who wrote (spec 005, section 3.1): a
             # family that is not yet a client is answered by the front desk.
-            seen = None
+            seen = applying = None
             if role == "enquirer":
                 seen = await front_desk.look(
                     conn, job.tenant_id, person_id, [message.body for message in messages],
                     uses_model=desk.uses_model, simulated=simulated, budget=budget,
                 )
+            elif role == "applicant":
+                # Someone who wants to work here is interviewed by the recruiter
+                # (spec 008, section 3.1).
+                applying = await recruiter.look(
+                    conn, job.tenant_id, person_id, uses_model=recruit.uses_model,
+                    simulated=simulated, budget=budget)
             else:
                 # If the owner holds this chat, nothing is read: no model call is
                 # spent, and the saving step below only keeps the messages for them.
@@ -105,38 +129,48 @@ def build(
                 closed_offer = None if items or held else await router.recently_closed_offer(
                     conn, job.tenant_id, person_id
                 )
-                # A reader that costs nothing is not counted against the limit, and
+                # A reader that costs nothing is not counted against the caps, and
                 # neither is a message whose meaning the simulator already knows.
-                may_ask = bool(items) and (
-                    simulated or not reader.uses_model
-                    or await budget.take(conn, job.tenant_id) == spend.OK
-                )
+                spent = None
+                if items and reader.uses_model and not simulated:
+                    took = await budget.take(conn, job.tenant_id)
+                    spent = None if took == spend.OK else took
 
         async def caregivers_reply() -> Apply:
             bodies = [message.body for message in messages]
             meant = [from_json(message.sim) for message in messages if message.sim is not None]
+            # Which limit stopped the model, if one did: a cap of ours, or the
+            # provider's own.
+            limit = spent
+            interpretation = None
             if items and len(meant) == len(messages):
                 # Every message came from the simulator, which knows what its people
                 # mean. No reader is asked, so a simulated day costs nothing.
-                interpretation, asked = sim.meaning(meant[-1], items), True
-            else:
-                try:
-                    interpretation = await interpret(reader, bodies, items) if may_ask else None
-                    asked = may_ask
-                except Exception as error:
-                    if not llm.at_its_limit(error):
-                        raise
-                    # The provider refused for its rate limit. That is a limit
-                    # like our own, not a failure to be tried again (spec 006,
-                    # section 7).
-                    interpretation, asked = None, False
+                interpretation = sim.meaning(meant[-1], items)
+            elif items:
+                if limit is None:
+                    try:
+                        interpretation = await interpret(reader, bodies, items)
+                    except Exception as error:
+                        if not llm.at_its_limit(error):
+                            raise
+                        # The provider refused for its rate limit. That is a
+                        # limit like our own, not a failure to be tried again
+                        # (spec 006, section 7).
+                        limit = spend.PROVIDER
+                if limit is not None:
+                    # A limit is not a reason to give a reply to the owner
+                    # (spec 007, rule 38): keywords read it, at once, as they
+                    # read every reply when there is no key at all.
+                    interpretation = await interpret(keywords, bodies, items)
 
             async def apply(conn: AsyncConnection) -> None:
+                if limit is not None:
+                    await spend.say_once(conn, job.tenant_id, limit)
                 await shift_monitor.handle_reply(
                     conn, job.tenant_id, conversation_id, person_id,
                     [message.id for message in messages], bodies, items, interpretation,
-                    closed_offer=closed_offer, over_limit=bool(items) and not asked,
-                    held_when_read=held,
+                    closed_offer=closed_offer, held_when_read=held,
                 )
 
             return apply
@@ -147,6 +181,9 @@ def build(
                     apply = await front_desk.read(
                         desk, seen, job.tenant_id, conversation_id, person_id, messages,
                         wording=writer is not None)
+                elif applying is not None:
+                    apply = await recruiter.read(
+                        recruit, applying, job.tenant_id, conversation_id, person_id, messages)
                 else:
                     apply = await caregivers_reply()
             except Exception:
@@ -203,6 +240,20 @@ def build(
 
         return _and_record(apply, job.tenant_id, calls)
 
+    async def mark_application(db: Database, job: Job) -> Apply | None:
+        """Hold a finished interview's answers against the checklist (spec
+        009, section 3.3): a short read, the marker with no transaction open,
+        then the step that locks the person, looks again and saves."""
+        with llm.collecting() as calls:
+            try:
+                apply = await marks.mark(db, job, marker, budget)
+            except Exception:
+                # The job will be tried again. What the failed call cost is kept.
+                async with db.transaction(job.tenant_id) as conn:
+                    await spend.record(conn, job.tenant_id, calls)
+                raise
+        return None if apply is None else _and_record(apply, job.tenant_id, calls)
+
     plain: dict[str, Handler] = {
         "expire_sandbox": expire_sandbox,
         "next_wave": next_wave,
@@ -215,15 +266,18 @@ def build(
         "sim_say": sim.sim_say,
         "sim_owner": sim_owner.act,
         "sim_family": sim_families.act,
+        "sim_applicant": sim_applicants.act,
     }
     on_failure: dict[str, Handler] = {
         "read_conversation": conversation_unreadable,
+        applications.MARKING: marks.gave_up,
         "next_wave": search_timer_failed,
         "search_deadline": search_timer_failed,
     }
     staged: dict[str, StagedHandler] = {
         "read_conversation": read_conversation,
         "send_message": send_message,
+        applications.MARKING: mark_application,
     }
     return plain, staged, on_failure
 
@@ -277,9 +331,11 @@ async def conversation_unreadable(conn: AsyncConnection, job: Job) -> None:
     if not unread:
         return
     bodies = [m.body for m in sorted(unread, key=lambda m: m.id)]
+    # An applicant is only ever sent one of the recruiter's own sentences.
+    sentence = "recruit_received" if row.role == "applicant" else "coordinator_will_reply"
     await gateway.queue_reply(
         conn, job.tenant_id, conversation_id,
-        render("coordinator_will_reply", row.language),
+        render(sentence, row.language),
         reason="The message could not be read, so a person will reply",
         not_if_just_said=True,
     )

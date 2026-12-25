@@ -189,7 +189,8 @@ async def test_keywords_read_every_simulated_phrase_as_what_it_means(
                    if about.get("kind") == "offer" else []}
         said = says(habits, turn, **about)
         read = await interpret_enquiry(KeywordDeskReader(), [body for body, _ in said], context)
-        meant = sim_families.meaning([meaning for _, meaning in said], context)
+        meant = sim_families.meaning([meaning for _, meaning in said], context,
+                                     [body for body, _ in said])
         assert (read.details, read.elsewhere, read.flags, read.time) == (
             meant.details, meant.elsewhere, meant.flags, meant.time), [b for b, _ in said]
         assert read.language in (language, None), [b for b, _ in said]
@@ -203,20 +204,27 @@ async def test_keywords_read_what_a_simulated_family_raises(language: str, raise
                 asked="area")
     read = await interpret_enquiry(KeywordDeskReader(), [body for body, _ in said], context)
 
-    assert read.flags == {raised} == sim_families.meaning([m for _, m in said], context).flags
+    meant = sim_families.meaning([m for _, m in said], context, [body for body, _ in said])
+    assert read.flags == {raised} == meant.flags
 
 
 def test_a_simulated_meaning_is_held_to_the_same_checks_as_a_readers() -> None:
     context = {"today": str(TODAY), "areas": AREAS, "have": {}, "asked": None, "offered": []}
     wild = {"turn": 0, "details": {"hours": "weekends", "who": "father", "start": "2031-01-01"},
-            "area": "Sector 99", "time": 2, "flags": ["medical", "rude"], "raises": None,
-            "language": "klingon"}
+            "area": "Sector 99", "place": "Sector 99", "time": 2,
+            "flags": ["medical", "rude"], "raises": None, "language": "klingon"}
 
-    form = sim_families.meaning([wild], context)
+    form = sim_families.meaning([wild], context, ["Sector 99 mein chahiye"])
 
     assert form.details == {"who": "father"}
     assert form.elsewhere and form.flags == {"medical"}
     assert form.time is None and form.language is None
+
+    # Spec 007, rule 35: "elsewhere" is believed only with the place in the
+    # message, for the simulator as for any reader.
+    unsaid = sim_families.meaning([wild], context, ["Papa ke liye chahiye"])
+    assert not unsaid.elsewhere and unsaid.unplaced
+    assert not sim_families.meaning([{**wild, "place": None}], context, ["Sector 99"]).elsewhere
 
 
 # --- whole scenarios ------------------------------------------------------------

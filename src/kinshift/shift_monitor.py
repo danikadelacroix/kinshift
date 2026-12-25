@@ -79,11 +79,12 @@ async def handle_reply(
     interpretation: Interpretation | None,
     *,
     closed_offer: str | None,
-    over_limit: bool,
     held_when_read: bool = False,
 ) -> None:
-    """Act on one person's new messages. `interpretation` is None when the
-    model was not asked (nothing open, or the model-call limit was reached)."""
+    """Act on one person's new messages. `interpretation` is None only when
+    nothing was read, because nothing is open for this person or the owner
+    holds the chat. A limit on model calls is not such a case: keywords read
+    then (spec 007, section 3.3)."""
     # Rule 17. The messages were read a moment ago with no lock held; the owner
     # may have taken the chat since. Look again under the person's lock, and if
     # the chat is held (or was when it was read), decide nothing.
@@ -128,10 +129,8 @@ async def handle_reply(
             await reply("coordinator_will_reply", "Nothing is open for this person")
             await tell_owner("A message arrived from someone with nothing open")
         return
-    if over_limit or interpretation is None:
-        await reply("coordinator_will_reply", "The model-call limit was reached")
-        await tell_owner("The model-call limit was reached, so this message was not read")
-        return
+    if interpretation is None:
+        raise RuntimeError("Something is open for this person, so their reply must be read.")
 
     intent, item = interpretation.intent, interpretation.item
     if intent == "unclear" or item is None:

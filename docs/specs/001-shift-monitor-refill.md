@@ -111,7 +111,9 @@ something definite. This is a product choice; say if you want it changed.
 ### 3.5 Limits
 
 - Each sandbox may make at most 60 model calls. Past that, no call is made and
-  the message is treated as `unclear`.
+  keywords read the message (spec 007, section 3.3; decided by the owner on
+  23 Dec 2026). *(Was: the message is treated as `unclear`, which in practice
+  gave it to the owner.)*
 - Automated tests never call a real model.
 
 ## 4. Acceptance checks
@@ -137,8 +139,9 @@ Each becomes at least one test, named after the check.
 10. A yes that arrives after the shift is filled or escalated confirms nobody.
 11. The model is never called while a transaction is open.
 12. A model answer that is not a valid form is treated as unclear, never acted on.
-13. Past the sandbox's model-call limit, no call is made and the message goes to
-    the owner.
+13. Past the sandbox's model-call limit, no call is made and keywords read the
+    message: a "Haan" to an open offer confirms the shift. *(Rewritten by spec
+    007, checks 144 to 147. Was: the message goes to the owner.)*
 14. Every step is on the timeline with a reason, and another tenant sees none of it.
 15. A message from someone with nothing open does not call the model; they get the
     neutral reply and the owner is told.

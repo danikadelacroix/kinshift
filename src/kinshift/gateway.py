@@ -4,14 +4,14 @@ Real people and simulated people use the same functions here, so the demo, the
 tests and a real agency all exercise the same code.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import cases, events, jobs, tenants
+from kinshift import applications, cases, events, jobs, tenants
 from kinshift.db import to_json
 from kinshift.locks import lock_person
 
@@ -45,6 +45,16 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
     # One step at a time for each person, so "is the chat held?" cannot change
     # between looking and saving.
     await lock_person(conn, message.person_id)
+    # Rule 41: an identity number in an applicant's message is replaced before
+    # the message is saved, so it is never in the database at all.
+    body, masked = message.body, False
+    role = (
+        await conn.execute(text("SELECT role FROM people WHERE id = :p"),
+                           {"p": message.person_id})
+    ).scalar_one_or_none()
+    if role == "applicant":
+        body, masked = applications.without_id_numbers(message.body)
+        message = replace(message, body=body)
     conversation_id, held = await _conversation(conn, message)
 
     message_id = (
@@ -52,9 +62,9 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
             text(
                 """
                 INSERT INTO messages (tenant_id, conversation_id, direction, kind, body,
-                                      external_message_id, status, occurred_at, sim)
+                                      external_message_id, status, occurred_at, sim, masked)
                 VALUES (:t, :conversation, 'in', :kind, :body, :external, :status,
-                        tenant_now(:t), CAST(:sim AS jsonb))
+                        tenant_now(:t), CAST(:sim AS jsonb), :masked)
                 ON CONFLICT (conversation_id, external_message_id)
                     WHERE direction = 'in' AND external_message_id IS NOT NULL
                     DO NOTHING
@@ -69,6 +79,7 @@ async def receive(conn: AsyncConnection, message: Inbound) -> int | None:
                 "external": message.external_message_id,
                 "status": "held" if held else "received",
                 "sim": to_json(message.sim) if message.sim else None,
+                "masked": masked,
             },
         )
     ).scalar_one_or_none()

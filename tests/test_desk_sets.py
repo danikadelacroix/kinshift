@@ -337,10 +337,11 @@ async def test_check_122_a_reader_is_scored_field_by_field() -> None:
         {"said": ["a"], "expect": {"hours": "night", "who": "father"}},   # right, and a miss
         {"said": ["b"], "expect": {"hours": "day"}},                      # wrong
         {"said": ["c"], "expect": {}},                                    # invented
-        {"said": ["d"], "asked": "area", "expect": {"area": "elsewhere", "flags": ["price"]}},
+        {"said": ["Noida"], "asked": "area",
+         "expect": {"area": "elsewhere", "flags": ["price"]}},
     ]
     answers = {"a": {"hours": "night"}, "b": {"hours": "night"}, "c": {"who": "mother"},
-               "d": {"area": "elsewhere", "flags": ["price", "medical"]}}
+               "Noida": {"area": "elsewhere", "place": "Noida", "flags": ["price", "medical"]}}
     reader = ScriptedDeskReader(lambda messages, context: json.dumps(answers[messages[0]]))
 
     score = await scoring.read_set(cases, reader)
@@ -353,7 +354,52 @@ async def test_check_122_a_reader_is_scored_field_by_field() -> None:
     assert [(mistake.said, mistake.field, mistake.read, mistake.meant)
             for mistake in score.costly] == [
         (["b"], "hours", "night", "day"), (["c"], "who", "mother", None),
-        (["d"], "flags", "medical", None)]
+        (["Noida"], "flags", "medical", None)]
+
+
+async def test_check_148_somewhere_else_with_no_place_is_counted_on_its_own() -> None:
+    """Spec 007, rule 35: a reader that says "somewhere else" with no such
+    place in the family's words is not believed, and the desk asks for the
+    area. The sheet counts how often, because each one costs a question."""
+    cases = [
+        {"said": ["Noida mein chahiye"], "asked": "area", "expect": {"area": "elsewhere"}},
+        {"said": ["Jaldi chahiye"], "asked": "area", "expect": {}},
+        {"said": ["Faridabad mein"], "asked": "area", "expect": {"area": "elsewhere"}},
+    ]
+    answers = {"Noida mein chahiye": {"area": "elsewhere", "place": "Noida"},
+               "Jaldi chahiye": {"area": "elsewhere"},            # a place nobody wrote
+               "Faridabad mein": {"area": "elsewhere"}}           # right, with no place given
+    reader = ScriptedDeskReader(lambda messages, context: json.dumps(answers[messages[0]]))
+
+    score = await scoring.read_set(cases, reader)
+
+    assert score.unplaced == [["Jaldi chahiye"], ["Faridabad mein"]]
+    assert score.fields["area"] == scoring.Tally(said=2, right=1, missed=1)
+    assert score.costly == [], "nobody was turned away for a place they never named"
+    section = "\n".join(scoring._reading_section("a reader", score))
+    assert ('Said "somewhere else" 2 times with no such place in the family\'s words'
+            in section)
+    assert "Jaldi chahiye" in section and "Faridabad mein" in section
+
+    careful = await scoring.read_set(cases[:1], reader)
+    assert careful.unplaced == []
+    assert 'Never said "somewhere else" without' in "\n".join(
+        scoring._reading_section("a reader", careful))
+
+
+@pytest.mark.parametrize("name", list(scoring.contestants(RECORDINGS)))
+async def test_check_138_no_reader_turns_away_a_family_that_named_no_place(name: str) -> None:
+    """Found by the first live run. Over the whole reading set, for keywords
+    and for every recorded model: "we do not serve your area" is only ever
+    the answer to a message whose careful reading is a place nobody serves."""
+    reader, _ = scoring.contestants(RECORDINGS)[name]
+    turned_away = []
+    for case in READING:
+        made = await scoring.turn(case, reader, None)
+        if made.move.kind == "not_served" and case["expect"].get("area") != "elsewhere":
+            turned_away.append(case["said"])
+
+    assert turned_away == []
 
 
 async def test_check_122_keywords_seldom_read_what_was_not_said() -> None:

@@ -12,6 +12,9 @@ BLANKS = {
     # The front desk's blanks (spec 005).
     "amount": "₹1,000", "first": "22 Dec, 6:00 pm", "second": "22 Dec, 6:30 pm",
     "areas": "Sector 14, Palam Vihar",
+    # The recruiter's blanks (spec 008): two lists and one of the agency's situations.
+    "skills": "1) Bathing, 2) Feeding", "example": "Sector 14",
+    "situation": "The person you care for falls and cannot get up. What do you do?",
 }
 EVERY = [(key, language) for key, versions in templates.TEMPLATES.items() for language in versions]
 

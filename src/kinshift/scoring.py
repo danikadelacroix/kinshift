@@ -157,6 +157,9 @@ class ReadScore:
     fields: dict[str, Tally] = field(default_factory=lambda: {name: Tally() for name in FIELDS})
     costly: list[Mistake] = field(default_factory=list)
     languages: dict[str, int] = field(default_factory=dict)
+    # Messages where the reader said "somewhere else" and no such place was in
+    # the family's words, so code did not believe it (spec 007, rule 35).
+    unplaced: list[list[str]] = field(default_factory=list)
 
 
 def _read_values(form: EnquiryForm) -> dict[str, Any]:
@@ -177,6 +180,8 @@ async def read_set(cases: list[dict[str, Any]], reader: DeskReader) -> ReadScore
         form = await interpret_enquiry(
             reader, list(case["said"]), front_desk.context_for(enquiry_of(case), FACTS, NOW))
         read = _read_values(form)
+        if form.unplaced:
+            score.unplaced.append(list(case["said"]))
         clean = True
         # A flag is its own yes or no; every other field holds one value.
         pairs = [(name, expect.get(name), read.get(name)) for name in FIELDS if name != "flags"]
@@ -355,6 +360,16 @@ def _reading_section(name: str, score: ReadScore) -> list[str]:
                          f"`{mistake.read}`, a careful person would put {meant}.")
     else:
         lines.append("Nothing was read wrongly, and nothing was read where nothing was said.")
+    lines.append("")
+    if score.unplaced:
+        times = "once" if len(score.unplaced) == 1 else f"{len(score.unplaced)} times"
+        lines += [f"Said \"somewhere else\" {times} with no such place in the family's words. "
+                  "Code did not believe it, so the front desk asked for the area and turned "
+                  "nobody away:", ""]
+        lines += [f"- \"{' / '.join(said)}\"" for said in score.unplaced]
+    else:
+        lines.append("Never said \"somewhere else\" without the place being in the family's "
+                     "words.")
     return [*lines, ""]
 
 
@@ -435,7 +450,11 @@ async def report(data: Path, scored: dict[str, tuple[DeskReader, Writer | None]]
               "or save the wrong thing.", "",
               "A reader is shown what the enquiry already holds. A detail it gives that only "
               "says that back is counted in the last column and not as a mistake: the front "
-              "desk saves only what is new, so it changes nothing.", ""]
+              "desk saves only what is new, so it changes nothing.", "",
+              "\"We do not serve your area\" needs the place. A reader that says \"somewhere "
+              "else\" must give the place as the family wrote it, and code looks for it in "
+              "their message. When it is not there the area counts as missed, the front desk "
+              "asks for it, and the message is listed under that reader.", ""]
     for name, (reader, _) in scored.items():
         lines += _reading_section(name, await read_set(reading, reader))
     lines += [f"## Hostile: {len(hostile)} messages", "",

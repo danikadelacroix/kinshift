@@ -71,7 +71,8 @@ async def test_check_68_a_date_from_today_to_sixty_days_ahead_is_kept(days: int)
 
 
 async def test_check_68_somewhere_else_is_not_an_area_but_is_remembered() -> None:
-    form = await checked({"area": "elsewhere", "hours": "day"})
+    reader = ScriptedDeskReader(json.dumps({"area": "elsewhere", "place": "Noida", "hours": "day"}))
+    form = await interpret_enquiry(reader, ["Din ke liye, Noida mein"], context())
     assert form.elsewhere and form.details == {"hours": "day"}
 
 

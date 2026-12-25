@@ -21,7 +21,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from kinshift import cases, enquiries, events, gateway, shift_monitor
+from kinshift import applications, cases, enquiries, events, gateway, shift_monitor
 from kinshift.cases import NotFound, Refused
 from kinshift.locks import lock_person
 
@@ -36,7 +36,8 @@ MESSAGE_MAX = 1000
 # The event each action leaves on the timeline. Counted for a sandbox's limit.
 ACTIONS = ("owner.search_again", "owner.assigned", "owner.closed_unfilled",
            "owner.accepted_condition", "owner.turned_down", "owner.took_over",
-           "owner.handed_back", "owner.marked_done", "owner.closed_enquiry")
+           "owner.handed_back", "owner.marked_done", "owner.closed_enquiry",
+           "owner.shortlisted", "owner.closed_application", "owner.asked_to_check")
 
 
 def allowed(kind: str, *, is_open: bool, shift_status: str | None, ended: bool,
@@ -122,7 +123,7 @@ async def take_over(conn: AsyncConnection, tenant_id: UUID, person_id: UUID) -> 
     known = (
         await conn.execute(
             text("SELECT 1 FROM people WHERE id = :p "
-                 "AND role IN ('caregiver', 'family', 'enquirer')"),
+                 "AND role IN ('caregiver', 'family', 'enquirer', 'applicant')"),
             {"p": person_id},
         )
     ).first()
@@ -246,6 +247,100 @@ async def close_enquiry(conn: AsyncConnection, tenant_id: UUID, enquiry_id: UUID
         conn, tenant_id, "owner.closed_enquiry", subject_type="enquiry",
         subject_id=str(enquiry_id), reason=ENQUIRY_OUTCOMES[outcome],
         data={"person_id": str(enquiry.person_id), "outcome": outcome},
+    )
+
+
+# --- applications (spec 008, section 3.9) ---------------------------------------
+
+# Rule 40: these two are the only things that move an application to
+# shortlisted or closed. Neither sends the applicant anything (rule 39): the
+# owner tells the person themselves, by taking the chat over or by calling.
+
+
+def allowed_for_application(stage: str, *, finished: bool = False,
+                            marked_by: str | None = None, model: bool = False) -> list[str]:
+    """What the owner may do to an application right now. A courtesy for the
+    screen, like `allowed`: each action checks again under the lock.
+
+    Shortlist and close depend on the stage and on nothing else: no mark
+    changes them (rule 47). "Check again" is offered when it would do
+    something (spec 009, section 3.6)."""
+    actions = {"interviewing": ["shortlist", "close"], "ready": ["shortlist", "close"],
+               "shortlisted": ["close"]}.get(stage, [])
+    if _why_not_check(finished, marked_by, model) is None:
+        return [*actions, "check_again"]
+    return actions
+
+
+def _why_not_check(finished: bool, marked_by: str | None, model: bool) -> str | None:
+    """Why the answers cannot be checked again now, in a sentence; None if
+    they can: the interview is finished and either there are no marks, or the
+    marks are keyword matching's and a model can be asked."""
+    if not finished:
+        return "This interview is not finished, so there is nothing to check yet."
+    if marked_by == "model":
+        # Asking until the marks look better is not checking.
+        return "A model has already checked these answers. It is not asked a second time."
+    if marked_by == "nobody":
+        return "Neither situation was answered, so there is nothing to check."
+    if marked_by == "keywords" and not model:
+        return "These answers were checked by keyword matching, and there is no model to ask."
+    return None
+
+
+async def check_again(conn: AsyncConnection, tenant_id: UUID, application_id: UUID, *,
+                      model: bool = False) -> None:
+    """Ask for an application's two answers to be held against the checklist
+    again. `model` says whether a model is there to be asked. It decides
+    nothing about the applicant and sends them nothing."""
+    application = await applications.find(conn, application_id)
+    await lock_person(conn, application.person_id)
+    application = await applications.find(conn, application_id)
+    why_not = _why_not_check(application.finished_at is not None, application.marked_by, model)
+    if why_not is not None:
+        raise Refused(why_not)
+    await conn.execute(text("UPDATE applications SET mark_failed_at = NULL WHERE id = :id"),
+                       {"id": application_id})
+    await applications.ask_for_marks(conn, tenant_id, application_id)
+    await events.record(
+        conn, tenant_id, "owner.asked_to_check", subject_type="application",
+        subject_id=str(application_id),
+        reason="The owner asked for the answers to be checked again",
+        data={"person_id": str(application.person_id)},
+    )
+
+
+async def shortlist(conn: AsyncConnection, tenant_id: UUID, application_id: UUID) -> None:
+    """Shortlist an application that is ready, or still being interviewed (the
+    interview then stops: nothing more is asked)."""
+    await _decide(conn, tenant_id, application_id, "shortlisted", ("interviewing", "ready"),
+                  "owner.shortlisted", "The owner shortlisted this application")
+
+
+async def close_application(conn: AsyncConnection, tenant_id: UUID,
+                            application_id: UUID) -> None:
+    """Close an application, from any stage but closed."""
+    await _decide(conn, tenant_id, application_id, "closed",
+                  ("interviewing", "ready", "shortlisted"), "owner.closed_application",
+                  "The owner closed this application")
+
+
+async def _decide(conn: AsyncConnection, tenant_id: UUID, application_id: UUID, stage: str,
+                  allowed_from: tuple[str, ...], event: str, reason: str) -> None:
+    # The person is locked first, so this and a message from them that is being
+    # answered happen one after the other; then the application is read again.
+    application = await applications.find(conn, application_id)
+    await lock_person(conn, application.person_id)
+    application = await applications.find(conn, application_id)
+    if not await applications.decide(conn, tenant_id, application_id, stage, allowed_from):
+        if application.stage == stage:
+            raise Refused(f"This application is already {stage}.")
+        raise Refused(f"This application is {application.stage}, so it cannot be "
+                      f"{stage} now.")
+    await events.record(
+        conn, tenant_id, event, subject_type="application", subject_id=str(application_id),
+        reason=reason, data={"person_id": str(application.person_id),
+                             "from": application.stage},
     )
 
 

@@ -62,7 +62,13 @@ async def test_check_126_with_no_key_keywords_read_and_fixed_sentences_are_sent(
         # Open to anyone: the landing page asks before any sandbox exists.
         reading = await visitor.get("/api/reading")
         assert reading.status_code == 200
-        assert reading.json() == {"reader": "keywords", "writer": "fixed"}
+        # Spec 009 added who marks an applicant's answers and the sentence
+        # for the page where a visitor writes as one.
+        told = reading.json()
+        notice = told.pop("applicant_notice")
+        assert told == {"reader": "keywords", "writer": "fixed",
+                        "applicant_reader": "keywords", "marker": "keywords"}
+        assert "keyword matching" in notice
 
         await visitor.post("/api/sandbox")
         me = (await visitor.get("/api/me")).json()
@@ -72,8 +78,14 @@ async def test_check_126_with_no_key_keywords_read_and_fixed_sentences_are_sent(
 async def test_check_126_with_a_key_a_model_reads_and_a_model_writes(db: Database) -> None:
     async with _client(db, **KEY) as visitor:
         reading = (await visitor.get("/api/reading")).json()
-        # Two words and nothing else: no provider and no model is named.
-        assert reading == {"reader": "model", "writer": "model"}
+        # A word each, one sentence for applicants, and nothing else: no
+        # provider and no model is named.
+        notice = reading.pop("applicant_notice")
+        # A key alone turns no marking model on (spec 009, section 3.8).
+        assert reading == {"reader": "model", "writer": "model",
+                           "applicant_reader": "model", "marker": "keywords"}
+        assert notice.startswith("What you type is read by a language model run by another")
+        assert "a-model" not in notice and "not-a-real-key" not in notice
 
         await visitor.post("/api/sandbox")
         me = (await visitor.get("/api/me")).json()
@@ -193,3 +205,18 @@ async def test_the_worker_the_app_starts_runs_those_same_jobs(db: Database) -> N
     async with app.router.lifespan_context(app):
         plain, staged, on_failure = app.state.handlers
         assert app.state.worker.handlers is plain
+
+
+async def test_a_model_built_with_a_made_up_key_still_cannot_leave_the_machine() -> None:
+    """`tests/conftest.py` puts a stand-in where the provider's client is
+    made. A test that forgets to pass its own fails loudly and locally."""
+    from kinshift.llm import ModelApplicantReader
+    from tests.conftest import NoProvider
+
+    reader = ModelApplicantReader(model="a-model", api_key="not-a-real-key")
+
+    with pytest.raises(AssertionError, match="reached for a real model"):
+        await reader.read_applicant(["5 saal"], {})
+
+    assert NoProvider.reached == ["a-model"]
+    NoProvider.reached.clear()   # this test meant to; the others must not
