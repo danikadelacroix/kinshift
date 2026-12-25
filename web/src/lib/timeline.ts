@@ -132,8 +132,9 @@ const clock = new Intl.DateTimeFormat("en-IN", {
 });
 const day = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "short" });
 
-/** A time on the agency's clock, which is India's: "8:00 pm". */
-export const timeOf = (iso: string) => clock.format(new Date(iso));
+/** A time on the agency's clock, which is India's: "8:00 pm".
+ *  Lowercased here because newer language data (CLDR 49) writes "PM" for en-IN. */
+export const timeOf = (iso: string) => clock.format(new Date(iso)).toLowerCase();
 export const dayOf = (iso: string) => day.format(new Date(iso));
 
 const dayAndMonth = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short" });
