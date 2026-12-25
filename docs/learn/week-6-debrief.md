@@ -772,10 +772,12 @@ make claims about code.
 10. **One API format.** The code speaks the OpenAI chat format. A provider
     that does not is one more small class.
 11. **On the free plan, the landing page's chat has about 100 model reads a
-    day,** shared with the front desk. After that a caregiver's reply gets
-    "the coordinator will reply" and a case for the owner: that is what the
-    shift monitor has done at a limit since week 2, and it is the wrong
-    thing for a landing page. Section 10 has the choices.
+    day,** shared with the front desk. When this was written, a caregiver's
+    reply after that got "the coordinator will reply" and a case for the
+    owner: what the shift monitor had done at a limit since week 2, and the
+    wrong thing for a landing page. **Fixed on 23 Dec 2026 (spec 007,
+    section 3.3): keywords read the reply at once.** The allowance itself is
+    still about 100 model reads a day.
 12. **Keywords take "I can't come" to be about a caregiver's first
     shift.** For someone on a shift now who means tomorrow's, that is the
     wrong one: the cancellation is refused and the owner is told, so it errs
@@ -935,9 +937,7 @@ make claims about code.
 ## 10. What comes next
 
 1. **The first live call is done; three things are left of it.**
-   - **Yours to confirm: check 123's new wording** (5.21). If you would
-     rather keep the old sentence and treat the "Sunita" case as a failing
-     test until something fixes it, say so and I will put it back that way.
+   - **Check 123's new wording** (5.21): you confirmed it on 23 Dec 2026.
    - **For a day when nothing else uses the reader:** the two browser
      checks (130: one enquiry typed in Hinglish and one in English; 131:
      the daily cap set to 1 for a moment), then the caregivers' 42 sample
@@ -960,7 +960,9 @@ make claims about code.
    is not live:** the landing page's one button does nothing from seven to
    eight, morning and evening, India time. It went into the same commit as
    the rest, so it reaches the site with the next deploy.
-4. **A decision for you: caregivers at a limit** (weakness 11). Three ways:
+4. **Decided, 23 Dec 2026: caregivers at a limit are read by keywords**
+   (weakness 11), choice (a) below. It is built in week 7 (spec 007). The
+   three ways were:
    (a) at a limit, caregivers' replies are read by keywords too, as the
    front desk's are; (b) only the front desk uses the model and caregivers
    stay on keywords; (c) Groq's paid plan, where a day of this demo costs
@@ -968,7 +970,8 @@ make claims about code.
    is (a): it is what the site does today with no key, it fixes the same
    thing for a sandbox's own 60 calls, and it changes one branch of spec
    001 with its tests.
-5. **Two proposals, not started, both from 5.18's rule.**
+5. **Two fixes from 5.18's rule, which you chose to build first in week 7
+   (spec 007).**
    - *"Not served" needs the place.* The reader gives the place name it
      read, and code refuses only when there is one and it is not on the
      agency's list; with no name, the desk asks for the area (weakness 21).
