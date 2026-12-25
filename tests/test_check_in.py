@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 
+from kinshift import seed, shift_monitor
 from kinshift.db import Database
 from kinshift.interpreter import interpret
 from kinshift.llm import RuleBasedReader
@@ -238,3 +240,52 @@ async def test_found_by_the_simulator_a_late_replacement_is_given_time_to_travel
 
     await at(agency, 4.2)                               # still not there after 45 minutes
     assert len(await agency.events("shift.opened")) == 2
+
+
+async def _timers_made(db: Database, tenant: UUID, after: int = 0) -> list[tuple]:
+    """Every job made for a shift since job `after`, oldest first: its kind,
+    the booked caregiver's phone and the shift's start. Jobs due at the same
+    moment run in this order."""
+    async with db.transaction(tenant) as conn:
+        rows = await conn.execute(
+            text("SELECT j.kind, p.phone, s.starts_at FROM jobs j "
+                 "JOIN shifts s ON s.id = CAST(j.payload->>'shift_id' AS uuid) "
+                 "JOIN people p ON p.id = s.caregiver_id "
+                 "WHERE j.tenant_id = :t AND j.id > :after ORDER BY j.id"),
+            {"t": tenant, "after": after})
+        return [tuple(row) for row in rows]
+
+
+async def test_found_by_the_simulator_timers_are_set_in_one_order_wherever_the_rows_sit(
+        db: Database, tenant: UUID) -> None:
+    """Found on 24 Dec 2026 by running 300 simulated agencies on a busy
+    machine: two of them came out differently. Jobs due at the same moment
+    run in the order they were made, and the timers for a whole agency were
+    made in whatever order the database handed back its shifts. That is the
+    order the rows sit in, and the database moves rows when it reuses space."""
+    async with db.transaction() as conn:
+        await conn.execute(
+            text("UPDATE tenants SET settings = settings || CAST(:more AS jsonb) WHERE id = :t"),
+            {"t": tenant, "more": '{"simulate_replies": true}'})
+    async with db.transaction(tenant) as conn:
+        await seed.seed_demo_agency(conn, tenant, caregivers=14, clients=6, days=2)
+        await shift_monitor.schedule_shift_timers(conn, tenant)
+    as_seeded = await _timers_made(db, tenant)
+    assert len({kind for kind, _, _ in as_seeded}) == 5, "the four timers and the arrival"
+
+    # Take every shift out and put the same rows back, last first: the same
+    # shifts, now sitting in the table (and in its indexes) the other way round.
+    async with db.transaction(tenant) as conn:
+        last = (await conn.execute(text("SELECT max(id) FROM jobs"))).scalar_one()
+        moved = await conn.execute(
+            text("WITH gone AS (DELETE FROM shifts RETURNING *) "
+                 "INSERT INTO shifts SELECT gone.* FROM gone "
+                 "JOIN people p ON p.id = gone.caregiver_id "
+                 "ORDER BY gone.starts_at DESC, p.phone DESC"))
+        assert moved.rowcount == 12
+        await shift_monitor.schedule_shift_timers(conn, tenant)
+
+    again = await _timers_made(db, tenant, after=last)
+    assert again == as_seeded
+    arrivals = [(start, phone) for kind, phone, start in again if kind == "sim_say"]
+    assert arrivals == sorted(arrivals), "by the shift's start, then the caregiver's phone"

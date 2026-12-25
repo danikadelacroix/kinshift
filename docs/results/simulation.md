@@ -1,6 +1,6 @@
 # Simulation results
 
-Run on 22 Dec 2026: 2000 simulated agencies (seeds 1000 to 2999), 24000 shifts, 648175 timeline events, in 650 seconds.
+Run on 24 Dec 2026: 2000 simulated agencies (seeds 1000 to 2999), 24000 shifts, 648176 timeline events, in 612 seconds.
 
 Everything here is simulated. The caregivers are made up, their habits are drawn from
 a seed, and no model read any message. The numbers show how the system behaves under

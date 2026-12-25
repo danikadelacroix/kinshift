@@ -683,6 +683,15 @@ async def turn_down(conn: AsyncConnection, tenant_id: UUID, shift: "_Shift",
 
 # --- reminders, arrival and no-shows (spec 002) ------------------------------
 
+# Timers for a whole agency are made in one order: by the shift's start, then
+# by the booked caregiver's phone. Jobs due at the same moment run in the
+# order they were made, so without this that order is wherever the rows
+# happen to sit in the table, and the database moves rows when it reuses
+# space (found by the simulator on a busy machine, 24 Dec 2026). A phone and a
+# start time are the same in every run of a seed; an id is not, so it comes
+# last and only settles what nothing else can.
+_IN_ONE_ORDER = "ORDER BY s.starts_at, p.phone, s.id"
+
 _TIMERS = (
     # kind, when it is due, only for reminders?
     ("shift_reminder", "s.starts_at - make_interval(secs => :remind)", True),
@@ -720,11 +729,11 @@ async def schedule_shift_timers(conn: AsyncConnection, tenant_id: UUID,
                        jsonb_build_object('shift_id', s.id, 'caregiver_id', s.caregiver_id,
                                           'booking', s.booking),
                        GREATEST({due}, tenant_now(:t))
-                FROM shifts s
-                WHERE s.caregiver_id IS NOT NULL
-                  AND s.status IN ('scheduled', 'confirmed')
+                FROM shifts s JOIN people p ON p.id = s.caregiver_id
+                WHERE s.status IN ('scheduled', 'confirmed')
                   AND (CAST(:shift AS uuid) IS NULL OR s.id = CAST(:shift AS uuid))
                   {only_future}
+                {_IN_ONE_ORDER}
                 """
             ),
             {"t": tenant_id, "kind": kind, "shift": shift_id, "remind": REMIND_BEFORE,
@@ -735,16 +744,16 @@ async def schedule_shift_timers(conn: AsyncConnection, tenant_id: UUID,
     # The end-of-shift timer also covers shifts already under way.
     await conn.execute(
         text(
-            """
+            f"""
             INSERT INTO jobs (tenant_id, kind, payload, run_at)
             SELECT s.tenant_id, 'shift_end',
                    jsonb_build_object('shift_id', s.id, 'caregiver_id', s.caregiver_id,
                                       'booking', s.booking),
                    GREATEST(s.ends_at, tenant_now(:t))
-            FROM shifts s
-            WHERE s.caregiver_id IS NOT NULL
-              AND s.status IN ('scheduled', 'confirmed', 'checked_in')
+            FROM shifts s JOIN people p ON p.id = s.caregiver_id
+            WHERE s.status IN ('scheduled', 'confirmed', 'checked_in')
               AND (CAST(:shift AS uuid) IS NULL OR s.id = CAST(:shift AS uuid))
+            {_IN_ONE_ORDER}
             """
         ),
         {"t": tenant_id, "shift": shift_id},

@@ -227,9 +227,10 @@ async def on_shifts_booked(conn: AsyncConnection, tenant_id: UUID,
                                       'person_id', s.caregiver_id),
                    GREATEST(s.starts_at - make_interval(secs => :early),
                             tenant_now(:t) + interval '1 minute')
-            FROM shifts s
-            WHERE s.caregiver_id IS NOT NULL AND s.status IN ('scheduled', 'confirmed')
+            FROM shifts s JOIN people p ON p.id = s.caregiver_id
+            WHERE s.status IN ('scheduled', 'confirmed')
               AND (CAST(:shift AS uuid) IS NULL OR s.id = CAST(:shift AS uuid))
+            ORDER BY s.starts_at, p.phone, s.id  -- one order: see shift_monitor._IN_ONE_ORDER
             """
         ),
         {"t": tenant_id, "shift": shift_id, "early": ARRIVE_BEFORE_START_SECONDS},
