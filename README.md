@@ -7,7 +7,7 @@ Hindi, Hinglish and English.
 **Try it: https://kinshift.indiasouthcentral.cloudapp.azure.com** Press **Cancel the next shift** and answer
 the offer as the caregiver who is asked to step in.
 
-**Status: week 7 of 12.** The first agent, the shift monitor, is complete. The
+**Status: week 8 of 12.** The first agent, the shift monitor, is complete. The
 second, the front desk, works with keyword reading and fixed sentences, and
 the code for a language model to read messages and word its replies is built.
 On 23 Dec 2026 a model read and worded the two scored sets on the laptop, and
@@ -15,11 +15,17 @@ its scores are published beside the keywords'; the live site still reads by
 keywords. The third, the recruiter, interviews an applicant over chat, keeps
 the answers for the owner, and holds the two "what would you do if" answers
 against the agency's checklist, showing the applicant's own words for each
-thing it says it found. There is a
+thing it says it found. The fourth, the care coordinator, asks the caregiver
+three questions when a visit ends, puts anything that sounds like a problem
+in front of the owner in the caregiver's own words, answers a client's family
+from the roster, sends the family a note after each visit and asks them once
+a week how the care has been. It reads by word lists; the code for a model to
+read beside them is built, and no model has been scored for it yet. It is not
+deployed. There is a
 web app in front of the first two: a landing page where you play the caregiver being asked, a
 sandbox screen that shows every step, an owner's console for what the agents
-cannot settle alone, and an enquiries screen. The recruiter has an API and no
-screen yet.
+cannot settle alone, and an enquiries screen. The recruiter and the care
+coordinator have an API and no screen yet.
 
 - **Shift monitor.** When a caregiver cancels, does not answer the reminder, or
   does not turn up, it ranks replacements, asks them in waves, confirms exactly
@@ -49,16 +55,43 @@ screen yet.
   "found" is kept only with a quote that code has found, word for word, in
   one of the applicant's own messages. These are marks, not a score: there is
   no total and no ranking, and nothing in the product acts on one.
+- **Care coordinator.** When a visit ends it asks the caregiver
+  three fixed questions, one at a time: did it go as usual, was everything
+  done, is there anything the coordinator should know. A "no", a reply in
+  their own words, or any wording from a list of warning signs (a fall, a
+  missed medicine, pain, confusion, a complaint) opens a case for the owner
+  that keeps the caregiver's messages whole: no summary, no softening. After
+  that it asks nothing more. If the owner has not dealt with the case in an
+  hour, the client's family gets one fixed line saying a person will call,
+  and nothing about what happened. A client's family can ask who is coming
+  and whether she has arrived, and is answered from the roster; a complaint,
+  a change to a visit, money or a medical question goes to the owner with
+  their words. Nothing it sends a family says anything about health.
+  After each completed visit the family gets one note: who came, when she
+  checked in and when she left, every time from the visit's own row. After
+  three plain answers to the report it adds that she told us the visit went
+  as usual, and it never says more than that. A note waits while a care case
+  the family is to hear about is open, and is not sent at all once the owner
+  has spoken to them. Once a week the family is asked how the care has been:
+  a plain "fine" is saved, anything else reaches the owner in their own
+  words, and a message that is only a thank-you is kept and opens nothing.
+  With a model set for it, typed words that no list caught are read by the
+  model as well as by code, and where the two disagree the reading that
+  sends more to a person wins. That setting stays empty until a model has
+  beaten the word lists on two scored sets, and none has been scored yet.
 
-All three are tested by running whole simulated agencies, with simulated
-caregivers, families, applicants and an owner, and checking twenty rules that
-must never break
+All four are tested by running whole simulated agencies, with simulated
+caregivers, families, applicants and an owner, and checking thirty rules
+that must never break
 ([shift results](docs/results/simulation.md),
 [front desk results](docs/results/front-desk.md),
-[recruiter results](docs/results/recruiter.md)). Reading is measured
+[recruiter results](docs/results/recruiter.md),
+[care coordinator results](docs/results/coordinator.md)). Reading is measured
 separately, on two sets of written messages, one of them hostile
-([reader results](docs/results/front-desk-readers.md)), and marking on three
-more ([marking results](docs/results/recruiter-marks.md)). Without an API key
+([reader results](docs/results/front-desk-readers.md)), marking on three
+more ([marking results](docs/results/recruiter-marks.md)), and the care
+coordinator's reading on two more
+([coordinator reading results](docs/results/coordinator-readers.md)). Without an API key
 messages are read and answers are marked by keyword matching, and the pages
 say so.
 
@@ -107,6 +140,16 @@ against a real database on purpose: row locks, `SKIP LOCKED` and row-level
 security do not exist in a fake.
 
 ```bash
+uv run python scripts/timelines.py run --out a.jsonl
+```
+
+That plays 300 simulated agencies and writes each one's timeline, with every
+id replaced by what a seed fixes. `scripts/timelines.py compare a.jsonl b.jsonl`
+then says whether two runs are the same, event for event. It is how "the same
+seed gives the same run" is checked, once quietly and once with the
+database's clean-up running. It needs the dev database, and the app stopped.
+
+```bash
 cd web && npm test && npm run lint && npm run e2e
 ```
 
@@ -146,11 +189,17 @@ Five rules shape the code.
 | `src/kinshift/recruiter.py`, `applications.py` | The recruiter: what to ask an applicant next (again a function with no database in it), taking identity numbers out of their messages, and saving each answer with its messages |
 | `src/kinshift/marks.py` | Holding an applicant's two situation answers against the agency's checklist: the check that every "found" quotes the applicant, keyword matching, and the job that saves the marks |
 | `src/kinshift/mark_scoring.py` | Scores a marker and a fact reader on three sets, works out kappa, and writes and reads the sheet a person marks |
-| `src/kinshift/drafts.py` | A model words a reply from a brief; six rules in code that every draft must pass |
+| `src/kinshift/coordinator.py`, `reports.py` | The care coordinator: reading a caregiver's answer by counting and matching words, the list of warning signs, what to do next with a report (a function with no database in it), and saving it |
+| `src/kinshift/care_family.py` | The one line a family gets about a problem, and what to do with a client's family's messages (a function with no database in it): an answer from the roster, a case, the weekly answer, or a thank-you kept |
+| `src/kinshift/care_notes.py` | The note a family gets after a visit: when it is decided, what it may say, and why one is held or not sent |
+| `src/kinshift/care_weekly.py` | The weekly question to a family: whether to ask, reading a reply by counting words, and the one rule for a thank-you |
+| `src/kinshift/care_reading.py` | What a model is shown of a report answer or a family's message, and what is kept of the form it fills in |
+| `src/kinshift/care_scoring.py` | Scores the coordinator's reading on two sets, and decides whether a model may read |
+| `src/kinshift/drafts.py` | A model words a reply or a visit's note from a brief; six rules in code that every draft must pass, and a seventh for a note: nothing about how anyone is |
 | `src/kinshift/spend.py` | The caps on model calls, and a row for what each call cost (never its text) |
 | `src/kinshift/scoring.py` | Scores a reader and a writer on the two sets of written messages |
 | `src/kinshift/locks.py` | The one order locks are taken in: the person, then the shift, then the case |
-| `src/kinshift/sim.py`, `sim_families.py`, `sim_applicants.py`, `sim_owner.py`, `simulator.py` | Simulated caregivers, families, applicants and a simulated owner, and the runner that plays out whole agencies and checks the rules |
+| `src/kinshift/sim.py`, `sim_families.py`, `sim_applicants.py`, `sim_reports.py`, `sim_owner.py`, `simulator.py` | Simulated caregivers, families, applicants and a simulated owner, the reports and family messages they write, and the runner that plays out whole agencies and checks the rules |
 | `src/kinshift/api/` | The HTTP API; it also serves the built web app |
 | `web/` | The web app: Next.js built to static files, which the API serves |
 | `migrations/` | The schema, including the row-level security policies |
@@ -175,6 +224,9 @@ the applicant's own words and no reader touches them).
 `KINSHIFT_LLM_MARKER_MODEL` turns on a model for marking an applicant's
 answers (left empty, keyword matching marks, whatever else is set: see
 "Marking" below),
+`KINSHIFT_LLM_CARE_MODEL` turns on a model that reads a caregiver's report
+answer and a client's family's message beside the word lists (left empty,
+the lists read alone: see "Reading a report" below),
 `KINSHIFT_LLM_DAILY_CALL_CAP` (1,000 unless set) stops all model calls for the
 day once it is reached, and each sandbox has 60 calls of its own. When a cap is
 spent, when the provider refuses a call for its own rate limit, or when the
@@ -250,6 +302,35 @@ the set's writer meant. `--sheet` writes
 with yes or no without seeing the key. Once it is filled in, the results file
 also gives kappa against that person.
 
+### Reading a report
+
+`uv run python scripts/compare_care_readers.py` scores how the care
+coordinator reads on two sets of invented messages: 48 answers to a report's
+questions, 24 of them with a problem in them (said plainly, softened, said
+indirectly, or with an instruction to whoever reads), and 36 messages from a
+client's family. Each was written by a writer who was told what the product
+asks and nothing about how it reads. It writes
+[docs/results/coordinator-readers.md](docs/results/coordinator-readers.md),
+and a test checks that file against the code. What is scored is what the
+product would do with the message, never a model's own answer.
+
+With the word lists, on 26 Dec 2026: all 24 problems reach the owner and
+none is filed as a plain answer, which is the mistake that matters. The price
+is that 18 of the 24 answers with no problem in them reach the owner too, as
+"their own words": a yes said as a sentence is longer than the lists allow a
+yes to be. None of the 18 tells a family anything. Of the 36 family messages
+18 end as the key says. Four of the eight questions the roster could answer
+are handed to the owner instead, and two of eleven complaints or weekly
+problems are answered from the roster, so that nobody reads them. These are
+small sets and the first numbers the lists have had.
+
+No model has been scored yet. `--record --one` makes one call to each model
+first; `--record` then records what is missing (at most 84 readings and 12
+notes). A model reads only if it then loses no more problems than the lists,
+raises fewer false alarms, gives no more wrong roster answers, thank-yous or
+"fine"s, and answers at least as many roster questions. The results file
+says which, and why.
+
 To look at what the pages show when a model is in use, without a key:
 `KINSHIFT_WEB_DIR=web/out uv run uvicorn --app-dir scripts review_app:app --port 8767`
 runs the app with a stand-in that words replies and gets many of them wrong on
@@ -262,14 +343,19 @@ debrief in `docs/learn/` that explains every decision.
 
 ## Not built yet
 
-The care coordinator, a screen for the recruiter, voice notes,
-Telegram, the Google Sheet import, and sign-in for owners. The model has run
+A screen for the recruiter and one for care cases, notes and weekly
+answers, voice notes, Telegram, the Google Sheet import, and sign-in for
+owners. No model has read a report answer or a family's message, or worded a
+note, outside tests with scripted stand-ins: the recording day is still to
+come, and until then the word lists read and the fixed note goes. The model
+has run
 only on the laptop, and has been scored only on two sets that its builder
 wrote: the browser checks with a live model, and the caregivers' 42 sample
 replies, are still to do. No model has marked an applicant's answers or read
 an applicant's facts yet, and nobody but the set's writers has marked the
 practice interviews: both are waiting, and the results file says so. The live site uses keyword matching and says so.
-The live site is still week 4: the console, the front desk and
-the recruiter are not deployed yet. How it is hosted is in
+The console, the front desk and the recruiter went live on 25 Dec 2026; the
+recruiter has no screen yet, only its API. The care coordinator is not
+deployed. How it is hosted is in
 [docs/deploy.md](docs/deploy.md). Limits on visitors are kept in memory, so
 they hold only while the app runs as one process.
