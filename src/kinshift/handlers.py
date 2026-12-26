@@ -16,8 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import (
     applications,
+    care_family,
+    care_notes,
+    care_reading,
+    care_weekly,
     cases,
     channels,
+    coordinator,
     drafts,
     events,
     front_desk,
@@ -31,15 +36,17 @@ from kinshift import (
     sim_applicants,
     sim_families,
     sim_owner,
+    sim_reports,
     spend,
     tenants,
 )
 from kinshift.db import Database, from_json
 from kinshift.drafts import Worded, Writer
-from kinshift.interpreter import interpret
+from kinshift.interpreter import UNCLEAR, interpret
 from kinshift.jobs import Job
 from kinshift.llm import (
     ApplicantReader,
+    CareReader,
     DeskReader,
     KeywordApplicantReader,
     KeywordDeskReader,
@@ -55,6 +62,7 @@ def build(
     reader: Reader, desk: DeskReader | None = None, writer: Writer | None = None, *,
     budget: spend.Budget | None = None, writer_timeout: float = 8.0,
     recruit: ApplicantReader | None = None, marker: marks.Marker | None = None,
+    care: CareReader | None = None,
 ) -> tuple[dict[str, Handler], dict[str, StagedHandler], dict[str, Handler]]:
     """The handler tables for a worker, wired to the given models: plain
     handlers, staged handlers, and what to do when a job of some kind gives up.
@@ -66,12 +74,16 @@ def build(
     in real seconds (rule 30). `recruit` reads an applicant's answers: keyword
     matching unless one is given, whether or not a model is configured (spec
     008, section 3.3). `marker` holds a finished interview's two answers
-    against the checklist; with none, keyword matching does (spec 009)."""
+    against the checklist; with none, keyword matching does (spec 009). `care`
+    reads a typed report answer and what a client's family types, beside
+    code's own reading; with none, the word lists read alone (spec 011)."""
     desk = desk or KeywordDeskReader()
     recruit = recruit or KeywordApplicantReader()
     budget = budget or spend.Budget()
     # What reads a caregiver's reply when the model is at a limit.
     keywords = RuleBasedReader()
+    # A care reader that costs nothing would add nothing to the word lists.
+    care_model = care if care is not None and care.uses_model else None
 
     async def read_conversation(db: Database, job: Job) -> Apply | None:
         """Read everything new in one chat, together, and act on it.
@@ -100,16 +112,25 @@ def build(
                     {"c": conversation_id},
                 )
             ).one()
-            if role == "enquirer" and any(message.sim is not None for message in messages):
+            if (role in ("enquirer", "family")
+                    and any(message.sim is not None for message in messages)):
                 if (await tenants.settings(conn, job.tenant_id)).get("sim_typed"):
                     # A scenario that tests reading and wording (spec 006,
-                    # section 3.10): what the families' messages carry is left
-                    # for their own bookkeeping, and their words are read.
+                    # section 3.10, and spec 011, check 315): what the
+                    # families' messages carry is left for their own
+                    # bookkeeping, and their words are read.
                     messages = [_Typed(message.id, message.body) for message in messages]
             simulated = all(message.sim is not None for message in messages)
             # Who answers is decided by who wrote (spec 005, section 3.1): a
             # family that is not yet a client is answered by the front desk.
-            seen = applying = None
+            seen = applying = care = None
+            family = False
+            # A model's reading of a family's messages: whether one is asked
+            # for, whether the weekly question was the last thing said to
+            # them, and which cap said no, if one did.
+            ask_about_family = after_weekly = False
+            family_spent = None
+            turn = coordinator.Turn(shifts=tuple(message.id for message in messages))
             if role == "enquirer":
                 seen = await front_desk.look(
                     conn, job.tenant_id, person_id, [message.body for message in messages],
@@ -121,6 +142,21 @@ def build(
                 applying = await recruiter.look(
                     conn, job.tenant_id, person_id, uses_model=recruit.uses_model,
                     simulated=simulated, budget=budget)
+            elif role == "family" and await care_family.is_a_clients(conn, person_id):
+                # A client's family is answered by the care coordinator (spec
+                # 010, section 3.10). Code reads them. With a care model set,
+                # typed words that no list caught are read by it as well (spec
+                # 011, section 3.6), never while the owner holds the chat.
+                family = True
+                if (care_model is not None and not simulated
+                        and care_family.for_a_reader([message.body for message in messages])
+                        and not await gateway.held(conn, person_id)):
+                    ask_about_family = True
+                    weekly = await care_weekly.open_for(
+                        conn, person_id, newest=max(message.id for message in messages))
+                    after_weekly = weekly is not None and weekly.last
+                    took = await budget.take(conn, job.tenant_id)
+                    family_spent = None if took == spend.OK else took
             else:
                 # If the owner holds this chat, nothing is read: no model call is
                 # spent, and the saving step below only keeps the messages for them.
@@ -129,21 +165,56 @@ def build(
                 closed_offer = None if items or held else await router.recently_closed_offer(
                     conn, job.tenant_id, person_id
                 )
+                # A caregiver with a report open, or a care case of theirs still
+                # waiting, may be answering the coordinator (spec 010, section
+                # 3.3). Which messages are whose is decided by code.
+                if role == "caregiver" and not held:
+                    care = await coordinator.look(conn, job.tenant_id, person_id)
+                    turn = coordinator.split(care, messages, items)
                 # A reader that costs nothing is not counted against the caps, and
                 # neither is a message whose meaning the simulator already knows.
+                # The coordinator's own messages are read by code.
                 spent = None
-                if items and reader.uses_model and not simulated:
+                if turn.shifts and items and reader.uses_model and not simulated:
                     took = await budget.take(conn, job.tenant_id)
                     spent = None if took == spend.OK else took
 
-        async def caregivers_reply() -> Apply:
+        async def familys_message() -> Apply:
             bodies = [message.body for message in messages]
-            meant = [from_json(message.sim) for message in messages if message.sim is not None]
+            read = None
+            limit = family_spent
+            if ask_about_family and limit is None:
+                assert care_model is not None
+                try:
+                    read = await care_reading.familys_message(care_model, bodies, after_weekly)
+                except Exception as error:
+                    if not llm.at_its_limit(error):
+                        raise
+                    # The provider's own limit: the lists read this turn, now.
+                    limit = spend.PROVIDER
+
+            async def apply(conn: AsyncConnection) -> None:
+                await care_family.handle_family(
+                    conn, job.tenant_id, conversation_id, person_id,
+                    [message.id for message in messages], bodies, read)
+                if limit is not None:
+                    await spend.say_once(conn, job.tenant_id, limit)
+
+            return apply
+
+        async def caregivers_reply() -> Apply:
+            # The shift monitor's part of the batch: all of it, unless some or
+            # all of it is the coordinator's.
+            theirs = [message for message in messages if message.id in turn.shifts]
+            bodies = [message.body for message in theirs]
+            meant = [from_json(message.sim) for message in theirs if message.sim is not None]
             # Which limit stopped the model, if one did: a cap of ours, or the
             # provider's own.
             limit = spent
             interpretation = None
-            if items and len(meant) == len(messages):
+            if not theirs:
+                pass
+            elif items and len(meant) == len(theirs):
                 # Every message came from the simulator, which knows what its people
                 # mean. No reader is asked, so a simulated day costs nothing.
                 interpretation = sim.meaning(meant[-1], items)
@@ -164,13 +235,69 @@ def build(
                     # read every reply when there is no key at all.
                     interpretation = await interpret(keywords, bodies, items)
 
+            # Typed words about a shift found in the coordinator's batch are
+            # the shift monitor's only if its reader found something in them.
+            shift_handles = bool(theirs) and (
+                not turn.shift_words
+                or (interpretation is not None and interpretation.intent != UNCLEAR.intent))
+            heard = coordinator.hear(turn, messages, shift_handles=shift_handles) \
+                if turn.ours else None
+
+            # A typed answer that no list caught, to a question that is open,
+            # is read by the care model as well, once (spec 011, section 3.6).
+            # Code's own reading is already made, and stands at any limit.
+            care_limit = None
+            if (care_model is not None and heard is not None and care is not None
+                    and heard.may_be_read(care.report)):
+                async with db.transaction(job.tenant_id) as conn:
+                    took = await budget.take(conn, job.tenant_id)
+                if took != spend.OK:
+                    care_limit = took
+                else:
+                    try:
+                        heard = heard.with_model(await care_reading.report_answer(
+                            care_model, list(heard.bodies), care.report.asked))
+                    except Exception as error:
+                        if not llm.at_its_limit(error):
+                            raise
+                        care_limit = spend.PROVIDER
+
             async def apply(conn: AsyncConnection) -> None:
-                if limit is not None:
-                    await spend.say_once(conn, job.tenant_id, limit)
-                await shift_monitor.handle_reply(
-                    conn, job.tenant_id, conversation_id, person_id,
-                    [message.id for message in messages], bodies, items, interpretation,
-                    closed_offer=closed_offer, held_when_read=held,
+                for reached in dict.fromkeys((limit, care_limit)):
+                    if reached is not None:
+                        await spend.say_once(conn, job.tenant_id, reached)
+
+                async def shift_reply() -> None:
+                    await shift_monitor.handle_reply(
+                        conn, job.tenant_id, conversation_id, person_id,
+                        [message.id for message in theirs], bodies, items, interpretation,
+                        closed_offer=closed_offer, held_when_read=held,
+                    )
+
+                if heard is None or care is None:
+                    await shift_reply()
+                    return
+
+                async def as_today() -> None:
+                    # Nothing was the coordinator's after all (its report
+                    # closed while this was being read). A person's words are
+                    # then handled as before there were reports, but never
+                    # read as a reply to a shift: no reader was asked that.
+                    # A simulated report answer is about no shift at all, so
+                    # it is handled as a message with nothing open: the owner
+                    # gets the words, and no offer or shift is touched.
+                    open_now = [] if simulated else items
+                    await shift_monitor.handle_reply(
+                        conn, job.tenant_id, conversation_id, person_id, list(heard.ids),
+                        list(heard.bodies), open_now, UNCLEAR if open_now else None,
+                        closed_offer=None if simulated else closed_offer, held_when_read=held,
+                    )
+
+                await coordinator.handle_turn(
+                    conn, job.tenant_id, conversation_id, person_id, care, heard,
+                    shift_reply=shift_reply if shift_handles else None,
+                    shares_messages=turn.shift_words,
+                    as_today=as_today,
                 )
 
             return apply
@@ -184,6 +311,8 @@ def build(
                 elif applying is not None:
                     apply = await recruiter.read(
                         recruit, applying, job.tenant_id, conversation_id, person_id, messages)
+                elif family:
+                    apply = await familys_message()
                 else:
                     apply = await caregivers_reply()
             except Exception:
@@ -254,6 +383,14 @@ def build(
                 raise
         return None if apply is None else _and_record(apply, job.tenant_id, calls)
 
+    async def visit_note(conn: AsyncConnection, job: Job) -> None:
+        """The note a family gets after a visit is decided (spec 011, section
+        3.2). With a writer set it may be saved with a brief, to be worded in
+        the send job like any other reply."""
+        await care_notes.decide(conn, job.tenant_id, UUID(job.payload["report_id"]),
+                                at_six=bool(job.payload.get("at_six")),
+                                wording=writer is not None)
+
     plain: dict[str, Handler] = {
         "expire_sandbox": expire_sandbox,
         "next_wave": next_wave,
@@ -262,6 +399,15 @@ def build(
         "shift_confirm_deadline": shift_timer,
         "shift_no_show": shift_timer,
         "shift_end": shift_timer,
+        "report_close": report_close,
+        "care_family_line": care_family_line,
+        "visit_note": visit_note,
+        "weekly_question": weekly_question,
+        "weekly_close": weekly_close,
+        "sim_report": sim_reports.act,
+        "sim_care_owner": sim_reports.owner_acts,
+        "sim_care_family": sim_reports.family_writes,
+        "sim_care_weekly": sim_reports.weekly_writes,
         "sim_reply": sim.sim_reply,
         "sim_say": sim.sim_say,
         "sim_owner": sim_owner.act,
@@ -357,6 +503,29 @@ async def search_timer_failed(conn: AsyncConnection, job: Job) -> None:
         conn, job.tenant_id, UUID(job.payload["shift_id"]),
         "A search timer failed, so the shift was handed to the owner",
     )
+
+
+async def report_close(conn: AsyncConnection, job: Job) -> None:
+    """A report's closing time (spec 010, section 3.2)."""
+    await coordinator.close_report(conn, job.tenant_id, UUID(job.payload["report_id"]))
+
+
+async def weekly_question(conn: AsyncConnection, job: Job) -> None:
+    """A client's weekly timer (spec 011, section 3.3): ask the family how the
+    care has been, or record why not, and set next week's timer."""
+    await care_weekly.due(conn, job.tenant_id, UUID(job.payload["client_id"]),
+                          int(job.payload["week"]), job.payload["due_at"])
+
+
+async def weekly_close(conn: AsyncConnection, job: Job) -> None:
+    """A weekly question's closing time: unanswered, it is closed."""
+    await care_weekly.close(conn, job.tenant_id, UUID(job.payload["question_id"]))
+
+
+async def care_family_line(conn: AsyncConnection, job: Job) -> None:
+    """The owner's time to deal with a care case is up (spec 010, section 3.9)."""
+    await care_family.line_due(conn, job.tenant_id, UUID(job.payload["case_id"]),
+                               moved=bool(job.payload.get("moved")))
 
 
 async def shift_timer(conn: AsyncConnection, job: Job) -> None:

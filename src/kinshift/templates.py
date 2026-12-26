@@ -377,6 +377,130 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "english": "We have your message. The agency's coordinator will read it.",
         "hindi": "आपका संदेश मिल गया है। एजेंसी के कोऑर्डिनेटर इसे पढ़ेंगे।",
     },
+    # --- the care coordinator (spec 010) ---------------------------------------
+    # The three questions of a report are the agency's own and live in its
+    # settings (`coordinator.DEMO_FACTS`). These are everything else it says.
+    # None of them says anything about what happened or about anyone's health
+    # (rule 60): a test holds each against the problem wording list.
+    "care_thanks": {
+        "hinglish": "Dhanyavaad, aapki report mil gayi.",
+        "english": "Thank you, we have your report.",
+        "hindi": "धन्यवाद, आपकी रिपोर्ट मिल गई।",
+    },
+    "care_raised": {
+        "hinglish": "Batane ke liye dhanyavaad. Coordinator ise padhenge aur aapko call "
+                    "karenge. Aur kuch ho to yahin likh dijiye.",
+        "english": "Thank you for telling us. The coordinator will read this and call you. "
+                   "If there is more, write it here.",
+        "hindi": "बताने के लिए धन्यवाद। कोऑर्डिनेटर इसे पढ़ेंगे और आपको कॉल करेंगे। "
+                 "और कुछ हो तो यहीं लिख दीजिए।",
+    },
+    "care_added": {
+        "hinglish": "Yeh bhi coordinator ke liye jod diya gaya hai.",
+        "english": "We have added this for the coordinator.",
+        "hindi": "यह भी कोऑर्डिनेटर के लिए जोड़ दिया गया है।",
+    },
+    "care_family_line": {
+        "hinglish": "{client} ki {when} ki visit ke baare mein coordinator aapko call karenge.",
+        "english": "The coordinator will call you about {client}'s visit of {when}.",
+        "hindi": "{client} की {when} की विज़िट के बारे में कोऑर्डिनेटर आपको कॉल करेंगे।",
+    },
+    "care_family_told": {
+        "hinglish": "Batane ke liye dhanyavaad. Coordinator is baare mein aapko call karenge.",
+        "english": "Thank you for telling us. The coordinator will call you about this.",
+        "hindi": "बताने के लिए धन्यवाद। कोऑर्डिनेटर इस बारे में आपको कॉल करेंगे।",
+    },
+    "care_who_booked": {
+        "hinglish": "{when} se shuru hone wali visit ke liye {caregiver} booked hain.",
+        "english": "{caregiver} is booked for the visit starting {when}.",
+        "hindi": "{when} से शुरू होने वाली विज़िट के लिए {caregiver} बुक हैं।",
+    },
+    "care_who_now": {
+        "hinglish": "{caregiver} abhi {client} ke saath hain, check-in {time} par hua tha.",
+        "english": "{caregiver} is with {client} now, and checked in at {time}.",
+        "hindi": "{caregiver} अभी {client} के साथ हैं, चेक-इन {time} पर हुआ था।",
+    },
+    "care_who_arranging": {
+        "hinglish": "{when} se shuru hone wali visit ke liye caregiver ka intezaam ho raha "
+                    "hai. Kaun aayega, yeh coordinator aapko batayenge.",
+        "english": "We are arranging a caregiver for the visit starting {when}. The "
+                   "coordinator will tell you who is coming.",
+        "hindi": "{when} से शुरू होने वाली विज़िट के लिए केयरगिवर का इंतज़ाम हो रहा है। "
+                 "कौन आएगा, यह कोऑर्डिनेटर आपको बताएँगे।",
+    },
+    "care_arrived": {
+        "hinglish": "{caregiver} ka check-in {time} par hua.",
+        "english": "{caregiver} checked in at {time}.",
+        "hindi": "{caregiver} का चेक-इन {time} पर हुआ।",
+    },
+    "care_not_arrived": {
+        "hinglish": "{caregiver} ka check-in abhi tak hua nahi hai.",
+        "english": "{caregiver} has not checked in yet.",
+        "hindi": "{caregiver} का चेक-इन अभी तक हुआ नहीं है।",
+    },
+    # The note after a visit (spec 011, section 3.2): who came and when, from
+    # the shift's own row, and with "told us" only after three plain answers.
+    # Four sentences, by whether a leaving time is on the row and whether
+    # "told us" is in it. Nothing else about a visit is ever said (rule 60).
+    "care_note": {
+        "hinglish": "{when} ki visit mein {caregiver} {client} ke saath rahe: check-in "
+                    "{arrived} par hua, check-out {left} par.",
+        "english": "{caregiver} was with {client} for the visit of {when}: checked in at "
+                   "{arrived}, left at {left}.",
+        "hindi": "{when} की विज़िट में {caregiver} {client} के साथ रहे: चेक-इन {arrived} पर "
+                 "हुआ, चेक-आउट {left} पर।",
+    },
+    "care_note_usual": {
+        "hinglish": "{when} ki visit mein {caregiver} {client} ke saath rahe: check-in "
+                    "{arrived} par hua, check-out {left} par. Unhone bataya ki visit roz "
+                    "jaisi rahi aur bataye gaye sab kaam ho gaye.",
+        "english": "{caregiver} was with {client} for the visit of {when}: checked in at "
+                   "{arrived}, left at {left}, and told us the visit went as usual and "
+                   "everything asked for was done.",
+        "hindi": "{when} की विज़िट में {caregiver} {client} के साथ रहे: चेक-इन {arrived} पर "
+                 "हुआ, चेक-आउट {left} पर। उन्होंने बताया कि विज़िट रोज़ जैसी रही और बताए गए "
+                 "सब काम हो गए।",
+    },
+    # The visit was completed by its end time: nobody gave a leaving time, so
+    # none is said.
+    "care_note_booked": {
+        "hinglish": "{when} ki visit mein {caregiver} {client} ke saath rahe: check-in "
+                    "{arrived} par hua. Visit {end} tak booked thi.",
+        "english": "{caregiver} was with {client} for the visit of {when}: checked in at "
+                   "{arrived}. The visit was booked until {end}.",
+        "hindi": "{when} की विज़िट में {caregiver} {client} के साथ रहे: चेक-इन {arrived} पर "
+                 "हुआ। विज़िट {end} तक बुक थी।",
+    },
+    "care_note_booked_usual": {
+        "hinglish": "{when} ki visit mein {caregiver} {client} ke saath rahe: check-in "
+                    "{arrived} par hua. Visit {end} tak booked thi. Unhone bataya ki visit "
+                    "roz jaisi rahi aur bataye gaye sab kaam ho gaye.",
+        "english": "{caregiver} was with {client} for the visit of {when}: checked in at "
+                   "{arrived}, and told us the visit went as usual and everything asked "
+                   "for was done. The visit was booked until {end}.",
+        "hindi": "{when} की विज़िट में {caregiver} {client} के साथ रहे: चेक-इन {arrived} पर "
+                 "हुआ। विज़िट {end} तक बुक थी। उन्होंने बताया कि विज़िट रोज़ जैसी रही और बताए "
+                 "गए सब काम हो गए।",
+    },
+    # What a family is told when it answers the weekly question (section 3.4).
+    "care_weekly_noted": {
+        "hinglish": "Dhanyavaad, humne note kar liya hai.",
+        "english": "Thank you, we have noted that.",
+        "hindi": "धन्यवाद, हमने नोट कर लिया है।",
+    },
+    "care_weekly_words": {
+        "hinglish": "Batane ke liye dhanyavaad. Coordinator ise padhenge.",
+        "english": "Thank you for telling us. The coordinator will read this.",
+        "hindi": "बताने के लिए धन्यवाद। कोऑर्डिनेटर इसे पढ़ेंगे।",
+    },
+    "care_family_other": {
+        "hinglish": "Aapka message mil gaya hai. Coordinator aapse jald baat karenge. Yahan "
+                    "aap pooch sakte hain ki kaun aa raha hai, aur caregiver aa gaye ya nahi.",
+        "english": "We have your message. The coordinator will get back to you soon. Here "
+                   "you can ask who is coming, and whether the caregiver has arrived.",
+        "hindi": "आपका संदेश मिल गया है। कोऑर्डिनेटर आपसे जल्द बात करेंगे। यहाँ आप पूछ "
+                 "सकते हैं कि कौन आ रहा है, और केयरगिवर आ गए या नहीं।",
+    },
 }
 
 

@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 START = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
 
 # The owner's key lives in `.env` on the laptop, and `Settings()` reads that
-# file. A value in the environment wins over the file, so these five empty ones
+# file. A value in the environment wins over the file, so these six empty ones
 # mean no test can reach a model, or spend money, whatever the file holds. A
 # test that wants a model passes its own values to `Settings(...)`.
-for _name in ("API_KEY", "MODEL", "WRITER_MODEL", "MARKER_MODEL", "BASE_URL"):
+for _name in ("API_KEY", "MODEL", "WRITER_MODEL", "MARKER_MODEL", "CARE_MODEL", "BASE_URL"):
     os.environ[f"KINSHIFT_LLM_{_name}"] = ""
 
 

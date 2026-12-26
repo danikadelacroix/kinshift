@@ -66,8 +66,13 @@ async def test_check_126_with_no_key_keywords_read_and_fixed_sentences_are_sent(
         # for the page where a visitor writes as one.
         told = reading.json()
         notice = told.pop("applicant_notice")
+        # Spec 010 added who reads a report after a visit and a client's
+        # family: code does, with a key or without one.
+        # Spec 011 added who words the note after a visit.
         assert told == {"reader": "keywords", "writer": "fixed",
-                        "applicant_reader": "keywords", "marker": "keywords"}
+                        "applicant_reader": "keywords", "marker": "keywords",
+                        "report_reader": "keywords", "care_family_reader": "keywords",
+                        "note_writer": "fixed"}
         assert "keyword matching" in notice
 
         await visitor.post("/api/sandbox")
@@ -82,8 +87,13 @@ async def test_check_126_with_a_key_a_model_reads_and_a_model_writes(db: Databas
         # provider and no model is named.
         notice = reading.pop("applicant_notice")
         # A key alone turns no marking model on (spec 009, section 3.8).
+        # No model reads a report or a client's family on a key alone: that
+        # has a setting of its own (spec 011, rule 71). The note after a
+        # visit is worded by the same writer as the front desk's replies.
         assert reading == {"reader": "model", "writer": "model",
-                           "applicant_reader": "model", "marker": "keywords"}
+                           "applicant_reader": "model", "marker": "keywords",
+                           "report_reader": "keywords", "care_family_reader": "keywords",
+                           "note_writer": "model"}
         assert notice.startswith("What you type is read by a language model run by another")
         assert "a-model" not in notice and "not-a-real-key" not in notice
 

@@ -1,10 +1,10 @@
 """Cases: the things waiting for the owner (spec 004, section 3.1).
 
 The timeline is the record of what happened. A case is one thing that is still
-waiting for a person: a shift nobody covered, a "yes, but", or a chat that
-needs a human. Each is opened in the same transaction as the decision that
-caused it (rule 18), so a case can never exist without its cause, or the cause
-without its case.
+waiting for a person: a shift nobody covered, a "yes, but", a chat that
+needs a human, or something said about a visit (a care case, spec 010). Each
+is opened in the same transaction as the decision that caused it (rule 18), so
+a case can never exist without its cause, or the cause without its case.
 
 Locks: a shift's cases are touched only while that shift is locked, and a chat
 case only while its person is locked. So the order everywhere is the person,
@@ -121,6 +121,62 @@ async def note_chat(conn: AsyncConnection, tenant_id: UUID, person_id: UUID, rea
     ).scalar_one()
     await _opened(conn, tenant_id, case_id, reason, data)
     await _tell_simulated_owner(conn, tenant_id, case_id, "chat", None, person_id)
+    return case_id
+
+
+# A moment in a care case also says who wrote (spec 010, section 3.8).
+CARE_NOTE = """
+    jsonb_build_array(jsonb_build_object(
+        'at', tenant_now(:t), 'reason', CAST(:reason AS text), 'by', CAST(:p AS text),
+        'messages', CAST(:messages AS jsonb)))
+"""
+
+
+async def note_care(conn: AsyncConnection, tenant_id: UUID, shift_id: UUID, person_id: UUID,
+                    reason: str, messages: list[str], *,
+                    message_ids: list[int] | None = None) -> UUID:
+    """Something said about a visit needs the owner. Opens the shift's care
+    case with the person's messages whole (rule 55), or adds a note to the one
+    already open: a second problem about the same visit, from the caregiver
+    or from the family, opens nothing. The caller holds the shift's lock,
+    which is what makes "look, then add or open" safe."""
+    values = {"t": tenant_id, "s": shift_id, "p": str(person_id), "reason": reason,
+              "messages": to_json(messages)}
+    data: dict[str, Any] = {"kind": "care", "shift_id": str(shift_id),
+                            "person_id": str(person_id), "messages": messages}
+    if message_ids is not None:
+        # Which messages these were, so rule I31 can account for each one.
+        data["message_ids"] = message_ids
+    case_id = (
+        await conn.execute(
+            text(
+                f"""
+                UPDATE cases SET notes = notes || {CARE_NOTE}
+                WHERE kind = 'care' AND status = 'open' AND shift_id = :s
+                RETURNING id
+                """
+            ),
+            values,
+        )
+    ).scalar_one_or_none()
+    if case_id is not None:
+        await events.record(conn, tenant_id, "case.noted", subject_type="case",
+                            subject_id=str(case_id), reason=reason, data=data)
+        return case_id
+    case_id = (
+        await conn.execute(
+            text(
+                f"""
+                INSERT INTO cases (tenant_id, kind, shift_id, person_id, reason, notes, opened_at)
+                VALUES (:t, 'care', :s, CAST(:p AS uuid), :reason, {CARE_NOTE}, tenant_now(:t))
+                RETURNING id
+                """
+            ),
+            values,
+        )
+    ).scalar_one()
+    await _opened(conn, tenant_id, case_id, reason, data)
+    await _tell_simulated_owner(conn, tenant_id, case_id, "care", shift_id, person_id)
     return case_id
 
 

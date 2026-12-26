@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import text
 
-from kinshift import seed, shift_monitor
+from kinshift import seed, shift_monitor, simulator
 from kinshift.db import Database
 from kinshift.interpreter import interpret
 from kinshift.llm import RuleBasedReader
@@ -289,3 +289,47 @@ async def test_found_by_the_simulator_timers_are_set_in_one_order_wherever_the_r
     assert again == as_seeded
     arrivals = [(start, phone) for kind, phone, start in again if kind == "sim_say"]
     assert arrivals == sorted(arrivals), "by the shift's start, then the caregiver's phone"
+
+
+async def test_found_by_the_simulator_arrived_said_twice_is_acknowledged_once_in_a_minute(
+    agency: Agency,
+) -> None:
+    """Rule I8 broke once, in seed 1273 with three workers on 26 Dec 2026: a
+    caregiver was told twice within a minute that her attendance was marked.
+    It did not happen again in 1,248 more runs, so how her "arrived" came to
+    be answered twice there is not known. This is the plain way to the same
+    two messages: "arrived" written twice, a few seconds apart, and read as
+    two batches."""
+    await at(agency, 3)
+    await agency.says(agency.meena, ARRIVED)
+    told = await agency.sent_to(agency.meena)
+    assert (await agency.shift_row()).status == "checked_in"
+
+    await agency.says(agency.meena, ARRIVED)             # a few seconds later
+
+    assert await agency.sent_to(agency.meena) == told
+    assert (await agency.shift_row()).status == "checked_in"
+    async with agency.db.transaction(agency.tenant) as conn:
+        broken = await simulator.check(conn, agency.tenant)
+    assert not [rule for rule in broken if rule.startswith("I8")]
+
+    # The rule is about a minute. Later, the same words are answered again.
+    await agency.advance(120)
+    await agency.says(agency.meena, ARRIVED)
+    assert await agency.sent_to(agency.meena) == [*told, told[-1]]
+
+
+@pytest.mark.parametrize("hours, words", [(1.5, COMING), (0.5, ARRIVED)],
+                         ids=["coming, after the reminder", "arrived, hours too early"])
+async def test_the_other_acknowledgements_are_not_repeated_within_a_minute_either(
+    agency: Agency, hours: float, words: str,
+) -> None:
+    """The same shape as the one the simulator found, seen by reading the code:
+    "coming" said twice, and "arrived" said twice long before the shift."""
+    await at(agency, hours)
+    await agency.says(agency.meena, words)
+    told = await agency.sent_to(agency.meena)
+
+    await agency.says(agency.meena, words)               # a few seconds later
+
+    assert await agency.sent_to(agency.meena) == told

@@ -2,8 +2,10 @@
 29 and 30)."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,6 +13,7 @@ import pytest
 from sqlalchemy import text
 
 from kinshift import handlers
+from kinshift.api import app as api
 from kinshift.api.app import create_app
 from kinshift.config import Settings
 from kinshift.db import Database
@@ -105,8 +108,16 @@ async def test_seen_while_building_a_page_is_checked_each_visit_and_its_files_ar
 # --- check 17 -----------------------------------------------------------------
 
 
-async def test_the_sixth_sandbox_from_one_address_is_refused_for_a_while(db: Database) -> None:
-    async with _client(db, trust_proxy=True, sandbox_window_seconds=0.4) as client:
+async def test_the_sixth_sandbox_from_one_address_is_refused_for_a_while(
+        db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window is ten minutes, on a clock this test moves itself. It used
+    to be 0.4 real seconds, so the five sandboxes had to be made in less than
+    that: alone they take 0.2, and in a full run on 26 Dec 2026 they took
+    longer, the sixth was let in, and the test failed for its own reasons."""
+    moved = [0.0]
+    monkeypatch.setattr(
+        api, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + moved[0]))
+    async with _client(db, trust_proxy=True, sandbox_window_seconds=600) as client:
         async def start(address: str) -> httpx.Response:
             client.cookies.clear()  # a new browser each time
             return await client.post("/api/sandbox", headers={"x-forwarded-for": address})
@@ -120,7 +131,9 @@ async def test_the_sixth_sandbox_from_one_address_is_refused_for_a_while(db: Dat
         assert (await start("198.51.100.9")).status_code == 201
         assert (await start("203.0.113.7, 198.51.100.10")).status_code == 201
 
-        await asyncio.sleep(0.45)
+        moved[0] += 599
+        assert (await start("203.0.113.7")).status_code == 429, "still inside the window"
+        moved[0] += 2
         assert (await start("203.0.113.7")).status_code == 201
 
 

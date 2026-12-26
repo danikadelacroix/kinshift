@@ -9,6 +9,7 @@ const KINDS: Record<string, { label: string; tone: Tone }> = {
   uncovered_shift: { label: "Shift not filled", tone: "danger" },
   condition: { label: "Yes, with a condition", tone: "warning" },
   chat: { label: "Chat needs you", tone: "neutral" },
+  care: { label: "Said about a visit", tone: "danger" },
 };
 
 /** A kind this page has never heard of still shows, under a plain name. */
@@ -19,6 +20,7 @@ export function headlineOf(found: Case): string {
   if (found.kind === "uncovered_shift" && found.shift) return `Nobody has taken ${found.shift.client}’s shift`;
   if (found.kind === "condition" && found.person) return `${found.person.name} said yes, with a condition`;
   if (found.kind === "chat" && found.person) return `${found.person.name}’s chat needs you`;
+  if (found.kind === "care" && found.person && found.shift) return `${found.person.name} wrote about ${found.shift.client}’s visit`;
   return "Something needs you";
 }
 
@@ -65,6 +67,9 @@ const ACTIONS: Record<string, Words> = {
   write: { label: (found) => `Write to ${found.chat?.name ?? "them"}`, doing: "Opening…" },
   // One call, two meanings: the API hands a held chat back, or just closes the case.
   done: { label: (found) => (found.chat?.held ? "Hand back to Kinshift" : "Mark as done"), doing: "Finishing…" },
+  // A care case (spec 010): either closes it, and the family's line then does not go.
+  "spoke-to-family": { label: () => "I have spoken to the family", doing: "Closing…" },
+  "nothing-wrong": { label: () => "Nothing was wrong", doing: "Closing…" },
 };
 
 export const knownActions = Object.keys(ACTIONS);

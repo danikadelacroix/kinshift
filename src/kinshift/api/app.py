@@ -19,6 +19,7 @@ from sqlalchemy import text
 
 from kinshift import (
     applications,
+    care_weekly,
     console,
     enquiries,
     events,
@@ -37,9 +38,11 @@ from kinshift.db import Database, from_json
 from kinshift.drafts import Writer, writer_from_settings
 from kinshift.llm import (
     ApplicantReader,
+    CareReader,
     DeskReader,
     Reader,
     applicant_reader_from_settings,
+    care_reader_from_settings,
     desk_reader_from_settings,
     reader_from_settings,
 )
@@ -47,6 +50,11 @@ from kinshift.worker import Worker
 
 COOKIE = "kinshift_sandbox"
 KEEP_FOR_GOOD = "public, max-age=31536000, immutable"
+# How many times a sandbox's "a caregiver reports a problem" may be pressed.
+# Each adds a visit and a case, like the three demo enquiries.
+MAX_DEMO_CARE_PROBLEMS = 3
+# ... and its "ask a family the weekly question". Each writes to one family.
+MAX_DEMO_WEEKLY_QUESTIONS = 3
 
 
 class NewMessage(BaseModel):
@@ -70,6 +78,7 @@ def create_app(
     db: Database | None = None, settings: Settings | None = None, reader: Reader | None = None,
     desk: DeskReader | None = None, writer: Writer | None = None,
     marker: marks.Marker | None = None, recruit: ApplicantReader | None = None,
+    care: CareReader | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     db = db or Database(settings.database_url)
@@ -87,18 +96,30 @@ def create_app(
     marker = marker or marks.marker_from_settings(settings)
     marked_by = marks.MODEL if marker is not None else marks.KEYWORDS
     read_by = marks.MODEL if recruit.uses_model else marks.KEYWORDS
+    # Who reads a report answer and a client's family's message beside the
+    # word lists: nobody, unless the care model is set (spec 011, rule 71).
+    care = care or care_reader_from_settings(settings)
+    care_read_by = "model" if care is not None and care.uses_model else "keywords"
     # What the pages are told, and all they are told: no provider, no model.
     reading = {"reader": "model" if reader.uses_model or desk.uses_model else "keywords",
                "writer": "model" if writer is not None else "fixed",
                "applicant_reader": read_by,
                "marker": marked_by,
                # For the page where a visitor writes as an applicant (rule 51).
-               "applicant_notice": marks.notice(marked_by, read_by)}
+               "applicant_notice": marks.notice(marked_by, read_by),
+               # A report after a visit and a client's family's message are
+               # read by code (spec 010), and by a model as well only when
+               # the care setting names one. A key alone changes nothing.
+               "report_reader": care_read_by,
+               "care_family_reader": care_read_by,
+               # The note after a visit is the one care sentence a model may
+               # word (spec 011, rule 72), by the same writer as the front desk.
+               "note_writer": "model" if writer is not None else "fixed"}
     # What each background job does, with this app's readers, writer and caps.
     # Built once and kept on the app, so a worker anywhere runs the same jobs.
     built = handlers.build(reader, desk, writer, budget=budget,
                            writer_timeout=settings.llm_writer_timeout_seconds,
-                           recruit=recruit, marker=marker)
+                           recruit=recruit, marker=marker, care=care)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -249,9 +270,13 @@ def create_app(
             ).first()
             if person is None:
                 raise HTTPException(404, "No such person in this sandbox.")
+            # What the visitor typed. A simulated person's message carries
+            # what it means (`sim`) and is not the visitor's: with reports on,
+            # the sandbox's own caregivers write several hundred in its life.
             sent = (
                 await conn.execute(
-                    text("SELECT count(*) FROM messages WHERE direction = 'in'")
+                    text("SELECT count(*) FROM messages WHERE direction = 'in' "
+                         "AND sim IS NULL")
                 )
             ).scalar_one()
             if sent >= settings.sandbox_max_inbound_messages:
@@ -363,6 +388,49 @@ def create_app(
     async def done(tenant_id: Tenant, case_id: UUID) -> dict:
         await owner_does(tenant_id, owner.done, case_id)
         return await after(tenant_id, case_id)
+
+    # --- the care coordinator (spec 010, section 3.12) --------------------------
+    #
+    # No screen is built for reports yet. A care case is on the console with
+    # every other case; its two actions are here.
+
+    @app.post("/api/cases/{case_id}/spoke-to-family")
+    async def spoke_to_family(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.spoke_to_family, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.post("/api/cases/{case_id}/nothing-wrong")
+    async def nothing_wrong(tenant_id: Tenant, case_id: UUID) -> dict:
+        await owner_does(tenant_id, owner.nothing_wrong, case_id)
+        return await after(tenant_id, case_id)
+
+    @app.get("/api/reports")
+    async def list_reports(tenant_id: Tenant) -> list[dict]:
+        async with db.transaction(tenant_id) as conn:
+            return await console.list_reports(conn)
+
+    @app.get("/api/reports/{report_id}")
+    async def one_report(tenant_id: Tenant, report_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.report_in_full(conn, tenant_id, report_id)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
+
+    # --- the weekly question (spec 011, section 3.9) ------------------------------
+
+    @app.get("/api/weekly-questions")
+    async def list_weekly_questions(tenant_id: Tenant) -> list[dict]:
+        async with db.transaction(tenant_id) as conn:
+            return await console.list_weekly(conn, tenant_id)
+
+    @app.get("/api/weekly-questions/{question_id}")
+    async def one_weekly_question(tenant_id: Tenant, question_id: UUID) -> dict:
+        async with db.transaction(tenant_id) as conn:
+            try:
+                return await console.weekly_in_full(conn, tenant_id, question_id)
+            except owner.NotFound as missing:
+                raise HTTPException(404, str(missing)) from None
 
     @app.get("/api/chats/{person_id}")
     async def chat(tenant_id: Tenant, person_id: UUID) -> dict:
@@ -610,6 +678,130 @@ def create_app(
                                          f"{enquiries.MAX_DEMO_FAMILIES} demo enquiries. "
                                          "Write as a new family yourself.") from None
         return {"person_id": str(person.id), "name": person.name}
+
+    @app.post("/api/demo/weekly-question", status_code=202)
+    async def demo_weekly_question(tenant_id: Tenant) -> dict:
+        """The sandbox's "ask a family the weekly question" (spec 011, 3.9).
+
+        A sandbox rarely lives a week of its own time, so this brings one
+        family's weekly timer forward to now. It skips no rule: the family is
+        one that may be asked, and a refusal says why in a sentence and
+        leaves nothing behind.
+        """
+        over = HTTPException(429, "This sandbox has had its "
+                                  f"{MAX_DEMO_WEEKLY_QUESTIONS} demo weekly questions.")
+        counting = text("SELECT count(*) FROM events WHERE type = 'demo.weekly_question'")
+        async with db.transaction(tenant_id) as conn:
+            if (await conn.execute(counting)).scalar_one() >= MAX_DEMO_WEEKLY_QUESTIONS:
+                raise over
+            try:
+                question_id = await care_weekly.ask_now(conn, tenant_id)
+            except care_weekly.CannotAsk as no:
+                raise HTTPException(409, str(no)) from None
+            # Counted again with the agency's row locked, so a double click
+            # cannot pass the limit. The lock comes after the family's and the
+            # visits', never before: a send job counts a model call on this
+            # row while it holds a person.
+            await conn.execute(text("SELECT 1 FROM tenants WHERE id = :t FOR UPDATE"),
+                               {"t": tenant_id})
+            if (await conn.execute(counting)).scalar_one() >= MAX_DEMO_WEEKLY_QUESTIONS:
+                raise over
+            asked = await console.weekly_in_full(conn, tenant_id, question_id)
+            await events.record(
+                conn, tenant_id, "demo.weekly_question", subject_type="weekly",
+                subject_id=str(question_id),
+                reason=f"Demo: {asked['family']['name']} was asked how "
+                       f"{asked['client']['name']}'s care has been this week",
+                data={"question_id": str(question_id), "client_id": asked["client"]["id"],
+                      "family_id": asked["family"]["id"]},
+            )
+        return {key: value for key, value in asked.items() if key not in ("case", "trail")}
+
+    @app.post("/api/demo/care-problem", status_code=202)
+    async def demo_care_problem(tenant_id: Tenant) -> dict:
+        """The sandbox's "a caregiver reports a problem" (spec 010, 3.12).
+
+        It adds one short visit that is under way and ends in ten sandbox
+        minutes, with a free caregiver checked in. Nothing else is arranged: the visit
+        ends by its own timer, its report opens, and the simulated caregiver's
+        answer carries a planted problem because this step names the visit.
+        """
+        async with db.transaction(tenant_id) as conn:
+            # Locked before counting, so a double click cannot pass the limit.
+            await conn.execute(text("SELECT 1 FROM tenants WHERE id = :t FOR UPDATE"),
+                               {"t": tenant_id})
+            made = (
+                await conn.execute(
+                    text("SELECT count(*) FROM events WHERE type = 'demo.care_problem'"))
+            ).scalar_one()
+            if made >= MAX_DEMO_CARE_PROBLEMS:
+                raise HTTPException(429, "This sandbox has had its "
+                                         f"{MAX_DEMO_CARE_PROBLEMS} demo reports.")
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                        WITH slot AS (
+                            SELECT tenant_now(:t) - interval '50 minutes' AS starts_at,
+                                   tenant_now(:t) + interval '10 minutes' AS ends_at
+                        )
+                        INSERT INTO shifts (tenant_id, client_id, caregiver_id, starts_at,
+                                            ends_at, status, confirmed_at, checked_in_at)
+                        SELECT :t, c.id, p.id, slot.starts_at, slot.ends_at, 'checked_in',
+                               slot.starts_at, slot.starts_at
+                        FROM slot,
+                             LATERAL (
+                                -- A client with a family to tell: one with no
+                                -- visit at this hour if there is one. (When the
+                                -- day shifts hand over to the night's, nobody
+                                -- is without one.)
+                                SELECT c.id FROM clients c
+                                WHERE c.family_id IS NOT NULL
+                                ORDER BY EXISTS (
+                                    SELECT 1 FROM shifts s WHERE s.client_id = c.id
+                                      AND s.starts_at < slot.ends_at
+                                      AND s.ends_at > slot.starts_at),
+                                  (SELECT count(*) FROM shifts s
+                                   WHERE s.client_id = c.id), c.name
+                                LIMIT 1) c,
+                             LATERAL (
+                                -- someone free, with no report or chat of their
+                                -- own in the way, whom no visitor is playing
+                                SELECT p.id FROM people p
+                                WHERE p.role = 'caregiver' AND NOT EXISTS (
+                                    SELECT 1 FROM shifts s WHERE s.caregiver_id = p.id
+                                      AND s.starts_at < slot.ends_at + :rest * interval '1 hour'
+                                      AND s.ends_at > slot.starts_at - :rest * interval '1 hour')
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM conversations v WHERE v.person_id = p.id
+                                      AND (v.channel = 'web' OR v.human_control))
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM shift_reports r WHERE r.caregiver_id = p.id
+                                      AND r.state = 'open')
+                                ORDER BY p.phone LIMIT 1) p
+                        RETURNING id, caregiver_id
+                        """
+                    ),
+                    {"t": tenant_id, "rest": shift_monitor.REST_HOURS},
+                )
+            ).first()
+            if row is None:
+                raise HTTPException(409, "Nobody is free to have been on a visit just now.")
+            caregiver = (
+                await conn.execute(text("SELECT name FROM people WHERE id = :p"),
+                                   {"p": row.caregiver_id})
+            ).scalar_one()
+            # Only the end-of-shift timer applies to a visit already under way.
+            await shift_monitor.schedule_shift_timers(conn, tenant_id, row.id)
+            await events.record(
+                conn, tenant_id, "demo.care_problem", subject_type="shift",
+                subject_id=str(row.id),
+                reason=f"Demo: {caregiver}'s visit ends in 10 minutes, and their report "
+                       "will carry a problem",
+                data={"shift_id": str(row.id), "caregiver_id": str(row.caregiver_id)},
+            )
+        return {"shift_id": str(row.id), "caregiver": caregiver,
+                "caregiver_id": str(row.caregiver_id)}
 
     @app.post("/api/demo/no-show", status_code=202)
     async def demo_no_show(tenant_id: Tenant) -> dict:

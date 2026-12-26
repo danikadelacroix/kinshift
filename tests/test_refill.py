@@ -13,6 +13,7 @@ from sqlalchemy import text
 from kinshift import gateway, shift_monitor, simulator, spend, tenants
 from kinshift.db import Database, from_json
 from kinshift.llm import ScriptedReader
+from kinshift.templates import render
 from tests.agency import BUT, CANCEL, GARBAGE, HUH, NO, YES, Agency, build_agency
 from tests.desk import TooMany
 
@@ -411,10 +412,16 @@ async def test_check_14_every_step_has_a_reason_and_other_tenants_see_nothing(
 
 
 async def test_check_15_someone_with_nothing_open_gets_a_neutral_reply(agency: Agency) -> None:
-    await agency.says(agency.family, "Hello, kal kaun aayega?")
+    """A caregiver with no shift, offer or reminder waiting. Until spec 010
+    this test wrote as a client's family ("kal kaun aayega?"); that question
+    is now answered from the roster (`tests/test_care_family.py`)."""
+    nobody_waits_for = agency.spare[0]
+
+    await agency.says(nobody_waits_for, "Hello, kal kiski shift hai?")
 
     assert agency.reader.calls == [], "the model is not called"
-    assert len(await agency.sent_to(agency.family)) == 1
+    assert await agency.sent_to(nobody_waits_for) == [
+        render("coordinator_will_reply", "hinglish")]
     assert len(await agency.events("owner.notified")) == 1
 
 
@@ -506,3 +513,37 @@ async def test_found_by_the_simulator_the_holding_reply_is_not_repeated_within_a
 
     assert len(await agency.sent_to(someone)) == 1
     assert len(await agency.events("owner.notified")) == 2, "the owner still hears about both"
+
+
+@pytest.mark.parametrize("moved", [0, 1])
+async def test_found_by_the_simulator_the_others_are_told_in_one_order_wherever_the_rows_sit(
+    agency: Agency, moved: int,
+) -> None:
+    """Found on 25 Dec 2026 by comparing 300 simulated agencies event for
+    event, once quietly and once with the database's clean-up running beside
+    them: 20 came out with the same events in another order. When a shift is
+    filled, everyone else who was asked is told at the same moment, and they
+    were told in whatever order the database handed back their offers. That
+    is the order the rows sit in, and the database moves rows when it reuses
+    space. Messages queued at the same moment are sent in the order they were
+    queued, so the order must come from what a seed fixes: the phone."""
+    await cancelled(agency)
+    winner, *others = list(await agency.offers())
+    assert len(others) == 2, "the first wave asks three"
+    for n, person in enumerate(others):
+        await agency.all("UPDATE people SET phone = :phone WHERE id = :p RETURNING id",
+                         phone=f"+91 00000 0000{8 + n}", p=person)
+    # One of the two offers is written again, which puts its row after the
+    # other's. Run once for each, so the rows sit both ways round.
+    await agency.all("UPDATE offers SET wave = wave WHERE caregiver_id = :p RETURNING id",
+                     p=others[moved])
+
+    await agency.says(winner, YES)
+
+    async with agency.db.transaction(agency.tenant) as conn:
+        filled = render("filled", "hinglish", when=await shift_monitor._when(conn, agency.shift))
+    told = await agency.all(
+        "SELECT p.phone FROM messages m JOIN conversations c ON c.id = m.conversation_id "
+        "JOIN people p ON p.id = c.person_id WHERE m.direction = 'out' "
+        "AND m.body = :filled ORDER BY m.id", filled=filled)
+    assert [row.phone for row in told] == ["+91 00000 00008", "+91 00000 00009"]

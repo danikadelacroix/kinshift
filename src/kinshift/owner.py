@@ -27,8 +27,8 @@ from kinshift.locks import lock_person
 
 __all__ = [
     "ACTIONS", "NotFound", "Refused", "accept", "allowed", "allowed_for_enquiry", "assign",
-    "close_enquiry", "close_unfilled", "done", "search_again", "take_over", "turn_down",
-    "write",
+    "close_enquiry", "close_unfilled", "done", "nothing_wrong", "search_again",
+    "spoke_to_family", "take_over", "turn_down", "write",
 ]
 
 MESSAGE_MAX = 1000
@@ -37,7 +37,8 @@ MESSAGE_MAX = 1000
 ACTIONS = ("owner.search_again", "owner.assigned", "owner.closed_unfilled",
            "owner.accepted_condition", "owner.turned_down", "owner.took_over",
            "owner.handed_back", "owner.marked_done", "owner.closed_enquiry",
-           "owner.shortlisted", "owner.closed_application", "owner.asked_to_check")
+           "owner.shortlisted", "owner.closed_application", "owner.asked_to_check",
+           "owner.spoke_to_family", "owner.nothing_wrong")
 
 
 def allowed(kind: str, *, is_open: bool, shift_status: str | None, ended: bool,
@@ -57,6 +58,9 @@ def allowed(kind: str, *, is_open: bool, shift_status: str | None, ended: bool,
     if kind == "condition":
         can_still_work = shift_status in ("searching", "escalated") and not ended
         return (["accept"] if can_still_work else []) + ["turn-down"]
+    if kind == "care":
+        # Either closes the case, and the family's line then does not go.
+        return ["spoke-to-family", "nothing-wrong"]
     return ["write" if held else "take-over", "done"]
 
 
@@ -217,6 +221,47 @@ async def done(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> None:
             reason="The owner handed the chat back; the agent answers the next message",
             data={"person_id": str(case.person_id)},
         )
+
+
+# --- a care case (spec 010, section 3.8) ----------------------------------------
+
+# The two ways an owner closes a care case, and what the timeline then says.
+CARE_OUTCOMES = {
+    "owner.spoke_to_family": "The owner has spoken to the family",
+    "owner.nothing_wrong": "The owner found that nothing was wrong",
+}
+
+
+async def spoke_to_family(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> None:
+    """"I have spoken to the family": the owner told them, in their own words."""
+    await _close_care(conn, tenant_id, case_id, "owner.spoke_to_family")
+
+
+async def nothing_wrong(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> None:
+    """"Nothing was wrong": a false alarm, closed before a family is worried by it."""
+    await _close_care(conn, tenant_id, case_id, "owner.nothing_wrong")
+
+
+async def _close_care(conn: AsyncConnection, tenant_id: UUID, case_id: UUID, step: str) -> None:
+    """Close a care case. Only the owner does (rule 64). The family's line is
+    tied to the case by its id and finds it closed, so it does not go. Refused
+    in a sentence, with nothing changed, if the case is already closed."""
+    case = await _case(conn, case_id, "care")
+    await lock_person(conn, case.person_id)
+    await shift_monitor.lock_shift(conn, case.shift_id)
+    await cases.must_be_open(conn, case_id)
+    await cases.close(conn, tenant_id, case_id, CARE_OUTCOMES[step])
+    await events.record(
+        conn, tenant_id, step, subject_type="case", subject_id=str(case_id),
+        reason=CARE_OUTCOMES[step],
+        data={"case_id": str(case_id), "shift_id": str(case.shift_id),
+              "person_id": str(case.person_id)},
+    )
+    # A note to the family that this case was holding is decided again (spec
+    # 011, section 3.2): by a job, because that takes the family's lock first.
+    from kinshift import care_notes
+
+    await care_notes.case_closed(conn, tenant_id, case.shift_id)
 
 
 # --- enquiries (spec 005, section 3.8) ------------------------------------------

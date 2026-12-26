@@ -80,9 +80,11 @@ async def test_a_message_goes_in_and_every_step_shows_on_the_timeline(
         "message.received",
         "message.duplicate",
         "conversation.read",
-        "message.queued",
+        # Spec 010: the first person listed is a client's family, and their
+        # message is the coordinator's. It opens the owner's case, then speaks.
         "owner.notified",
         "case.opened",      # spec 004: "the owner is told" now opens a case as well
+        "message.queued",
         "message.sent",
     ]
     assert all(event["reason"] for event in timeline if event["type"] == "conversation.read")

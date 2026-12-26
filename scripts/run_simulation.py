@@ -35,6 +35,15 @@ recruiter (spec 008, section 3.10), with three workers. It writes
 docs/results/recruiter.md and leaves the other two files alone. With --owner a
 simulated owner shortlists and closes some of them, a few before the interview
 is over; that run is printed and not written.
+
+    uv run python scripts/run_simulation.py --runs 300 --coordinator
+
+turns reports on: every completed visit's caregiver is asked how it went and
+answers by habit, the clients' families write in, and a simulated owner deals
+with the care cases (spec 010, section 3.11), with three workers. It writes
+docs/results/coordinator.md and leaves the other three files alone. With
+--owner a simulated owner also acts on every other kind of case; that run is
+printed and not written.
 """
 
 import argparse
@@ -51,6 +60,7 @@ from kinshift.simulator import Outcome, run_scenario
 RESULTS = Path(__file__).resolve().parent.parent / "docs" / "results" / "simulation.md"
 FRONT_DESK = RESULTS.with_name("front-desk.md")
 RECRUITER = RESULTS.with_name("recruiter.md")
+COORDINATOR = RESULTS.with_name("coordinator.md")
 EARLIER = "## Earlier runs"
 FAMILIES = 12
 APPLICANTS = 10
@@ -192,23 +202,167 @@ def recruiter_report(outcomes: list[Outcome], runs: int, first_seed: int, second
     return lines
 
 
+def coordinator_report(outcomes: list[Outcome], runs: int, first_seed: int, seconds: float,
+                       owner: bool) -> list[str]:
+    """What the reports, the care cases and the families' messages came to
+    (spec 010, section 3.11)."""
+    broken = [o for o in outcomes if o.violations]
+    total = lambda name: sum(getattr(o, name) for o in outcomes)  # noqa: E731
+
+    def summed(name: str) -> dict[str, int]:
+        ended: dict[str, int] = {}
+        for outcome in outcomes:
+            for how, count in getattr(outcome, name).items():
+                ended[how] = ended.get(how, 0) + count
+        return dict(sorted(ended.items(), key=lambda item: (-item[1], item[0])))
+
+    completed = sum(o.final_statuses.get("completed", 0) for o in outcomes)
+    said, reached = total("problems_said"), total("problems_reached")
+    held = summed("family_lines_held")
+    owed, got = total("family_owed"), total("family_reached")
+    lines = [
+        "# Care coordinator: simulation results",
+        "",
+        f"Run on {date.today():%d %b %Y}: {runs} simulated agencies (seeds {first_seed} to "
+        f"{first_seed + runs - 1}), each asking its caregivers how every completed visit went,"
+        " with the clients' families writing in and a simulated owner dealing with the care "
+        "cases" + (", and with every other kind of case" if owner else "")
+        + f", three workers, in {seconds:.0f} seconds.",
+        "",
+        "Everything here is simulated. The caregivers and families are made up and their",
+        "habits are drawn from a seed: who answers, who answers late, who stops halfway, and",
+        "in whose report a problem is planted. Each simulated message carries what it means,",
+        "so no reader read anything: these numbers measure the steps the coordinator takes,",
+        "not how well it reads. A typed answer is read by counting and matching words, and",
+        "how well that reads is not measured here (spec 011 scores it on written reports).",
+        "",
+        "A planted problem's words are one of a few fixed sentences. \"Reached the owner\"",
+        "means those words are on a case for the owner, character for character.",
+        "",
+        "Since spec 011 a family is also sent a note after each completed visit and asked,",
+        "once a week, how the care has been. A week in these runs is one day, so that two",
+        "days hold two questions. Simulated families thank us for a note, answer the",
+        "weekly question in one of four ways or not at all, and each of their messages",
+        "carries what it means. How well typed words are read is in",
+        "`coordinator-readers.md`, not here.",
+        "",
+        "These runs use three workers, so that the owner, the caregivers and the families",
+        "really do act at the same moment. Who goes first at such a moment is the machine's,",
+        "not the seed's, so two runs of the same code differ by a few in the lines about",
+        "visits and reports (on 26 Dec 2026, 16 to 20 of the 300 agencies against a run with",
+        "one worker). No rule may break in any of them. The comparison that must be exact is",
+        "made with one worker: with notes and the weekly question on and off, every agency's",
+        "report numbers are the same (spec 011, section 7).",
+        "",
+        "| Measure | Result |",
+        "|---|---|",
+        f"| Runs that broke a rule (I1 to I6, I8 to I31) | {len(broken)} of {runs} |",
+        f"| Model calls made | {total('model_calls')} |",
+        f"| Visits completed | {completed} |",
+        f"| Reports opened, one for each | {total('reports')} |",
+        f"| Report questions asked a second time | {total('report_asked_twice')} |",
+        "| Questions saved as \"not answered\" (after the second asking, or at the report's "
+        f"closing time) | {total('report_given_up')} |",
+        f"| Reports the dice planted a problem in | {total('problems_planted')} |",
+        f"| Planted problems the caregiver did say | {said} |",
+        "| ... and of those said, reached the owner, word for word | "
+        f"{reached} ({reached / said:.1%}) |" if said else "| ... reached the owner | n/a |",
+        "| Planted on a caregiver who stopped answering before saying it | "
+        f"{total('problems_never_said')} |",
+        f"| Care cases opened (from reports and from families) | {total('care_cases')} |",
+        "| Families sent the one line, because the case was still open when the owner's "
+        f"time ran out | {total('family_lines')} |",
+    ]
+    lines += [f"| Line not sent: {why} | {count} |" for why, count in held.items()]
+    lines += [
+        f"| Messages from clients' families | {total('family_messages')} |",
+        "| Notes sent to a family after a visit | "
+        f"{total('notes_told_us') + total('notes_plain')} |",
+        "| ... that say the caregiver told us the visit went as usual | "
+        f"{total('notes_told_us')} |",
+        f"| ... that say only who came and when | {total('notes_plain')} |",
+        f"| Notes that waited for a care case | {total('notes_held')} |",
+        f"| Notes moved to six in the morning by quiet hours | {total('notes_moved')} |",
+    ]
+    lines += [f"| Note not sent: {why} | {count} |"
+              for why, count in summed("notes_not_sent").items()]
+    lines += [
+        f"| Weekly questions asked | {total('weekly_asked')} |",
+        f"| ... asked a second time | {total('weekly_asked_twice')} |",
+    ]
+    lines += [f"| Week not asked: {why} | {count} |"
+              for why, count in summed("weekly_not_asked").items()]
+    lines += [
+        "| Thank-yous kept, with nothing sent and no case | "
+        f"{total('acknowledgements')} |",
+        f"| What a family wrote that should reach the owner | {owed} |",
+        f"| ... and did, word for word | {got} ({got / owed:.1%}) |" if owed
+        else "| ... and did | n/a |",
+        "",
+        "The product plan's measure for this agent is the planted problems line: every one",
+        "that was said must reach the owner.",
+        "",
+        "How each report stood at the end of the run:",
+        "",
+        "| Ended as | Reports |",
+        "|---|---|",
+    ]
+    lines += [f"| {how} | {count} |" for how, count in summed("reports_ended").items()]
+    lines += ["", "How each care case stood at the end of the run:", "",
+              "| Ended as | Cases |", "|---|---|"]
+    lines += [f"| {how} | {count} |" for how, count in summed("care_cases_ended").items()]
+    lines += ["", "What became of each note that waited for a care case:", "",
+              "| Ended as | Notes |", "|---|---|"]
+    lines += [f"| {how} | {count} |" for how, count in summed("notes_held_ended").items()]
+    lines += ["", "How each weekly question that was asked ended:", "",
+              "| Ended as | Questions |", "|---|---|"]
+    lines += [f"| {how} | {count} |" for how, count in summed("weekly_ended").items()]
+    names = {"care_who_booked": "Told who is booked, from the roster",
+             "care_who_now": "Told who is with the client now, and since when",
+             "care_who_arranging": "Told that a caregiver is being arranged",
+             "care_arrived": "Told the check-in time",
+             "care_not_arrived": "Told that she has not checked in yet"}
+    lines += ["", "What became of each message from a client's family:", "",
+              "| What happened | Messages |", "|---|---|"]
+    lines += [f"| {names.get(what, 'To the owner, with their words: ' + what)} | {count} |"
+              for what, count in summed("family_answers").items()]
+    lines.append("")
+    if broken:
+        lines += ["## Runs that broke a rule", ""]
+        lines += [f"- seed {o.seed}: {'; '.join(o.violations)}" for o in broken[:50]]
+        lines.append("")
+    return lines
+
+
 async def main(runs: int, first_seed: int, parallel: int, owner: bool = False,
-               front_desk: bool = False, recruiter: bool = False) -> None:
+               front_desk: bool = False, recruiter: bool = False,
+               coordinator: bool = False) -> None:
     db = Database(Settings().database_url)
     gate = asyncio.Semaphore(parallel)
     started = time.perf_counter()
 
     async def one(seed: int) -> Outcome:
         async with gate:
-            return await run_scenario(db, seed, owner=owner,
-                                      workers=3 if owner or front_desk or recruiter else 1,
-                                      families=FAMILIES if front_desk else 0,
-                                      applicants=APPLICANTS if recruiter else 0)
+            return await run_scenario(
+                db, seed, owner=owner,
+                workers=3 if owner or front_desk or recruiter or coordinator else 1,
+                families=FAMILIES if front_desk else 0,
+                applicants=APPLICANTS if recruiter else 0, care=coordinator)
 
     outcomes = await asyncio.gather(*(one(first_seed + n) for n in range(runs)))
     await db.dispose()
     seconds = time.perf_counter() - started
 
+    if coordinator:
+        lines = coordinator_report(outcomes, runs, first_seed, seconds, owner)
+        print("\n".join(lines))
+        if owner or front_desk or recruiter:
+            print("Not written to the results file: the published figures are the "
+                  "coordinator's alone.")
+        else:
+            COORDINATOR.parent.mkdir(parents=True, exist_ok=True)
+            COORDINATOR.write_text("\n".join(lines))
+        return
     if recruiter:
         lines = recruiter_report(outcomes, runs, first_seed, seconds, owner)
         print("\n".join(lines))
@@ -307,6 +461,8 @@ if __name__ == "__main__":
                         help="add simulated families; writes docs/results/front-desk.md")
     parser.add_argument("--recruiter", action="store_true",
                         help="add simulated applicants; writes docs/results/recruiter.md")
+    parser.add_argument("--coordinator", action="store_true",
+                        help="turn reports on; writes docs/results/coordinator.md")
     args = parser.parse_args()
     asyncio.run(main(args.runs, args.first_seed, args.parallel, args.owner, args.front_desk,
-                     args.recruiter))
+                     args.recruiter, args.coordinator))

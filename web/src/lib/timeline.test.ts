@@ -17,7 +17,7 @@ function recordedEventTypes(): string[] {
   const found = new Set<string>();
   for (const file of files) {
     const source = readFileSync(join(root, file), "utf8");
-    const pattern = /"((?:shift|offer|message|owner|case|sim|demo|sandbox|job|conversation|enquiry|model)\.[a-z_]+)"/g;
+    const pattern = /"((?:shift|offer|message|owner|case|sim|demo|sandbox|job|conversation|enquiry|model|report|care)\.[a-z_]+)"/g;
     for (const match of source.matchAll(pattern)) found.add(match[1]);
   }
   // Written in the source as f"offer.{status}".

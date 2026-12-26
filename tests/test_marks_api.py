@@ -270,4 +270,5 @@ async def test_check_214_with_a_marking_model_the_sentence_says_so(db: Database)
     assert reading["marker"] == "model" and reading["applicant_notice"] == BY_A_MODEL
     # Nothing about which company or which model (spec 006, rule 34).
     assert set(reading) == {"reader", "writer", "applicant_reader", "marker",
-                            "applicant_notice"}
+                            "applicant_notice", "report_reader", "care_family_reader",
+                            "note_writer"}

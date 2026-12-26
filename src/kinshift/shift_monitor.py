@@ -49,7 +49,15 @@ REPLACEMENT_TRAVEL = 45 * 60
 
 # Messages that two parts of the system can each decide to send at nearly the
 # same moment. The person should hear them once.
-ONCE_A_MINUTE = {"filled", "no_longer_needed", "coordinator_will_reply"}
+#
+# The last three are said back to something the caregiver wrote: "coming",
+# "arrived", or "arrived" long before the shift. Written twice in a minute and
+# read as two batches, each got the same line (rule I8 broke once in a
+# simulated agency on 26 Dec 2026, which is how it was looked for). None of
+# them names a shift, and no two shifts of one person are a minute apart, so
+# a second one within the minute is always a repeat.
+ONCE_A_MINUTE = {"filled", "no_longer_needed", "coordinator_will_reply",
+                 "checked_in", "reminder_confirmed", "too_early"}
 
 OPEN_OFFERS = "SELECT count(*) FROM offers WHERE shift_id = :s AND status = 'sent'"
 
@@ -764,6 +772,11 @@ async def schedule_shift_timers(conn: AsyncConnection, tenant_id: UUID,
 async def shift_timer(conn: AsyncConnection, tenant_id: UUID, kind: str, shift_id: UUID,
                       caregiver_id: UUID, booking: int = 0) -> None:
     """One of the four timers has gone off. Look at the shift as it is now."""
+    if kind == "shift_end":
+        # Completing a shift opens its caregiver's report (spec 010), and a
+        # report is only touched while its caregiver is locked. The one lock
+        # order is the person, then the shift.
+        await lock_person(conn, caregiver_id)
     shift = await lock_shift(conn, shift_id)
     if shift.caregiver_id != caregiver_id:
         return  # the shift has passed to someone else since this timer was set
@@ -812,7 +825,9 @@ async def shift_timer(conn: AsyncConnection, tenant_id: UUID, kind: str, shift_i
         if booked:
             await _open_unattended(conn, tenant_id, shift, "no_show")
     elif kind == "shift_end" and shift.status == "checked_in":
-        await _complete(conn, tenant_id, shift, "The shift's end time passed")
+        await _complete(conn, tenant_id, shift, "The shift's end time passed",
+                        left_by="end_time")
+        await _ask_how_it_went(conn, tenant_id, shift)
 
 
 async def attend(conn: AsyncConnection, tenant_id: UUID, shift_id: UUID, person_id: UUID,
@@ -832,8 +847,11 @@ async def attend(conn: AsyncConnection, tenant_id: UUID, shift_id: UUID, person_
 
     if intent == "check_out":
         if holds_it and shift.status == "checked_in":
-            await _complete(conn, tenant_id, shift, "The caregiver said they are leaving")
+            await _complete(conn, tenant_id, shift, "The caregiver said they are leaving",
+                            left_by="caregiver")
             await reply("checked_out", "Acknowledging the end of the shift", name=name)
+            # After the thank-you, so the first question follows it in the chat.
+            await _ask_how_it_went(conn, tenant_id, shift)
             return None
         await reply("coordinator_will_reply", "Said they are leaving a shift they are not on")
         return "A caregiver said they were leaving a shift they had not checked in to"
@@ -921,18 +939,31 @@ async def _mark_attending(conn: AsyncConnection, tenant_id: UUID, shift: "_Shift
 
 
 async def _complete(conn: AsyncConnection, tenant_id: UUID, shift: "_Shift",
-                    reason: str) -> None:
+                    reason: str, *, left_by: str) -> None:
+    """`left_by` says how the visit ended: its caregiver said she was leaving,
+    or its end time passed. The time is set either way, so without this the
+    note to the family could not tell a time somebody gave from one nobody
+    did (spec 011, section 3.2)."""
     await conn.execute(
         text(
-            "UPDATE shifts SET status = 'completed', checked_out_at = tenant_now(:t) "
-            "WHERE id = :s"
+            "UPDATE shifts SET status = 'completed', checked_out_at = tenant_now(:t), "
+            "left_by = :by WHERE id = :s"
         ),
-        {"t": tenant_id, "s": shift.id},
+        {"t": tenant_id, "s": shift.id, "by": left_by},
     )
     await events.record(
         conn, tenant_id, "shift.completed", subject_type="shift", subject_id=str(shift.id),
         reason=reason,
     )
+
+
+async def _ask_how_it_went(conn: AsyncConnection, tenant_id: UUID, shift: "_Shift") -> None:
+    """The shift has just been completed: its report opens in the same
+    transaction (spec 010, section 3.2). Nothing about the shift depends on
+    it, and with reports off it does nothing."""
+    from kinshift import coordinator
+
+    await coordinator.open_report(conn, tenant_id, shift)
 
 
 async def _open_unattended(conn: AsyncConnection, tenant_id: UUID, shift: "_Shift",
@@ -1029,6 +1060,8 @@ class _Shift:
         self.opened_because: str | None = row.opened_because
         self.confirmed_at: datetime | None = row.confirmed_at
         self.checked_in_at: datetime | None = row.checked_in_at
+        self.checked_out_at: datetime | None = row.checked_out_at
+        self.left_by: str | None = row.left_by
         self.booking: int = row.booking  # goes up each time the shift is given to someone
         self.pincode: str | None = row.pincode
         self.prefs: dict = from_json(row.prefs)
@@ -1040,7 +1073,8 @@ class _Shift:
 _SHIFT = """
     SELECT s.status, s.caregiver_id, s.cancelled_by, s.client_id, s.starts_at,
            s.ends_at, s.search_wave, s.search_round, s.gave_up_ids,
-           s.opened_because, s.confirmed_at, s.checked_in_at, s.booking,
+           s.opened_because, s.confirmed_at, s.checked_in_at, s.checked_out_at,
+           s.left_by, s.booking,
            c.name AS client_name, c.family_id,
            c.pincode, c.prefs, t.timezone, tenant_now(s.tenant_id) AS now
     FROM shifts s
@@ -1206,8 +1240,17 @@ async def _close_other_offers(conn: AsyncConnection, tenant_id: UUID, shift_id: 
     rows = (
         await conn.execute(
             text(
+                # Everyone is told at the same moment, and messages queued at
+                # the same moment go out in the order they were queued. So the
+                # order is named, by what a seed fixes: an UPDATE hands its
+                # rows back in the order they sit in the table, and the
+                # database moves rows (spec 002, section 6).
+                "WITH closed AS ("
                 "UPDATE offers SET status = :status, closed_at = tenant_now(:t) "
-                "WHERE shift_id = :s AND status = 'sent' RETURNING caregiver_id"
+                "WHERE shift_id = :s AND status = 'sent' RETURNING caregiver_id) "
+                "SELECT closed.caregiver_id FROM closed "
+                "JOIN people p ON p.id = closed.caregiver_id "
+                "ORDER BY p.phone, closed.caregiver_id"
             ),
             {"status": status, "t": tenant_id, "s": shift_id},
         )

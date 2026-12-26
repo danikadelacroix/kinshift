@@ -213,6 +213,7 @@ async def queue_reply(
 async def notify(
     conn: AsyncConnection, tenant_id: UUID, person_id: UUID, body: str, *, reason: str,
     not_if_just_said: bool = False, shift_id: UUID | None = None,
+    brief: dict[str, Any] | None = None,
 ) -> int | None:
     """Send a message to a person, on the chat they last used with us.
 
@@ -221,7 +222,8 @@ async def notify(
     """
     conversation_id = await conversation_for(conn, tenant_id, person_id)
     return await queue_reply(conn, tenant_id, conversation_id, body, reason=reason,
-                             not_if_just_said=not_if_just_said, shift_id=shift_id)
+                             not_if_just_said=not_if_just_said, shift_id=shift_id,
+                             brief=brief)
 
 
 async def held(conn: AsyncConnection, person_id: UUID) -> bool:

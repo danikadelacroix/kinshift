@@ -10,7 +10,10 @@ people send messages and timers go off, through the same gateway, worker and
 handlers as real traffic (spec 002, rule 10). With `owner=True` a simulated
 owner also acts on some of the cases, through the same functions the console
 calls (spec 004, section 3.7). With `families`, that many simulated families
-write in to the front desk during the run (spec 005, section 3.9).
+write in to the front desk during the run (spec 005, section 3.9). With
+`care`, every completed visit's caregiver is asked how it went and answers by
+habit, the clients' families write in, and a simulated owner deals with the
+care cases (spec 010, section 3.11).
 
 After the run, `check` looks for anything that must never happen (section 3.5).
 """
@@ -30,6 +33,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import (
     applications,
+    care_family,
+    care_notes,
+    care_weekly,
+    coordinator,
     drafts,
     enquiries,
     front_desk,
@@ -43,6 +50,7 @@ from kinshift import (
     sim,
     sim_applicants,
     sim_families,
+    sim_reports,
     templates,
     tenants,
 )
@@ -112,6 +120,49 @@ class Outcome:
     marks_made: int = 0  # "found" or "no words found", for a situation that was answered
     marks_found: int = 0
     marker_calls: int = 0  # model calls made to mark: none, for simulated applicants
+    # The care coordinator (spec 010, section 3.11). All zero in a run without it.
+    reports: int = 0
+    # How each report stood at the end: every question answered, some given
+    # up on, closed with no answer, passed to the owner, or still open.
+    reports_ended: dict[str, int] = field(default_factory=dict)
+    report_asked_twice: int = 0  # report questions asked a second time
+    report_given_up: int = 0  # ... and saved as "not answered"
+    # A problem the dice planted in a report: a no, their own words, problem
+    # wording or an emergency. Counted for reports that exist.
+    problems_planted: int = 0
+    problems_said: int = 0  # ... that the caregiver did say
+    # ... and of those said, whose words are on a case for the owner, whole.
+    problems_reached: int = 0
+    problems_never_said: int = 0  # planted on someone who stopped answering first
+    care_cases: int = 0
+    care_cases_ended: dict[str, int] = field(default_factory=dict)
+    family_lines: int = 0  # the one line, sent
+    # A line that was due and did not go, by why: the owner closed the case
+    # first, the family had already been told, and so on.
+    family_lines_held: dict[str, int] = field(default_factory=dict)
+    family_messages: int = 0  # what the clients' families wrote in
+    # ... and what became of each: answered from the roster, a care case with
+    # their words, or handed to the owner.
+    family_answers: dict[str, int] = field(default_factory=dict)
+    # The note after a visit and the weekly question (spec 011, section 3.8).
+    # All zero in a run without them.
+    notes_told_us: int = 0  # notes sent that say the visit went as usual
+    notes_plain: int = 0  # notes sent that say only who came and when
+    notes_held: int = 0  # notes that waited for a care case ...
+    notes_held_ended: dict[str, int] = field(default_factory=dict)  # ... and what became of each
+    notes_moved: int = 0  # notes moved to six in the morning by quiet hours
+    notes_not_sent: dict[str, int] = field(default_factory=dict)  # by why
+    weekly_asked: int = 0
+    weekly_asked_twice: int = 0
+    weekly_ended: dict[str, int] = field(default_factory=dict)  # how each one asked ended
+    weekly_not_asked: dict[str, int] = field(default_factory=dict)  # by why
+    acknowledgements: int = 0  # thank-yous kept, with nothing sent and no case
+    # What a family wrote that should reach the owner (all but a question
+    # about the roster, a thank-you and a plain "fine"), and how much of it
+    # is on a case, character for character.
+    family_owed: int = 0
+    family_reached: int = 0
+    model_calls: int = 0  # every model call of the run, of any kind
     violations: list[str] = field(default_factory=list)
 
     def summary(self) -> tuple:
@@ -125,7 +176,18 @@ class Outcome:
                 self.applications, sorted(self.applications_ended.items()), self.could_finish,
                 self.finished_as_meant, sorted(self.interview_messages), self.ids_replaced,
                 self.asked_twice, self.questions_given_up, self.interviews_finished,
-                self.interviews_marked, self.marks_made, self.marks_found, self.marker_calls)
+                self.interviews_marked, self.marks_made, self.marks_found, self.marker_calls,
+                self.reports, sorted(self.reports_ended.items()), self.report_asked_twice,
+                self.report_given_up, self.problems_planted, self.problems_said,
+                self.problems_reached, self.problems_never_said, self.care_cases,
+                sorted(self.care_cases_ended.items()), self.family_lines,
+                sorted(self.family_lines_held.items()), self.family_messages,
+                sorted(self.family_answers.items()), self.notes_told_us, self.notes_plain,
+                self.notes_held, sorted(self.notes_held_ended.items()), self.notes_moved,
+                sorted(self.notes_not_sent.items()), self.weekly_asked,
+                self.weekly_asked_twice, sorted(self.weekly_ended.items()),
+                sorted(self.weekly_not_asked.items()), self.acknowledgements,
+                self.family_owed, self.family_reached, self.model_calls)
 
 
 class CarelessWriter:
@@ -155,6 +217,24 @@ class CarelessWriter:
         "too_long": {"hinglish": " Dhanyavaad.", "english": " Thank you.", "hindi": " धन्यवाद।"},
     }
 
+    # The ways it goes about the note after a visit (spec 011, section 3.7).
+    # It is given blanks for the names, so the name it writes is one it made up.
+    NOTE_WAYS = ("good", "wellbeing", "problem", "no_blank", "twice", "named", "usual",
+                 "wrong_time", "extra_number", "second_question", "wrong_script", "nothing",
+                 "too_long", "down")
+    _NOTE_MORE = {
+        "wellbeing": {"hinglish": " Woh bilkul theek hain.", "english": " They are doing well.",
+                      "hindi": " वे बिल्कुल ठीक हैं।"},
+        "problem": {"hinglish": " Unhe bukhar nahi tha.", "english": " There was no fever.",
+                    "hindi": " उन्हें बुखार नहीं था।"},
+        "twice": {"hinglish": " [CAREGIVER] ko dhanyavaad.", "english": " Thanks to [CAREGIVER].",
+                  "hindi": " [CAREGIVER] को धन्यवाद।"},
+        # Said of a visit whose caregiver told us no such thing.
+        "usual": {"hinglish": " Visit roz jaisi rahi.", "english": " The visit went as usual.",
+                  "hindi": " विज़िट रोज़ जैसी रही।"},
+    }
+    _SOMEBODY = {"hinglish": "unke", "english": "them", "hindi": "उनके"}
+
     def __init__(self, seed: int) -> None:
         self.seed = seed
         # Every draft it got wrong on purpose. None of these may ever be sent.
@@ -165,7 +245,7 @@ class CarelessWriter:
         dice = roll(self.seed, "writer", shown)
         if dice < 0.4:
             return "good"
-        rest = self.WAYS[1:]
+        rest = (self.NOTE_WAYS if brief.get("kind") == drafts.NOTE else self.WAYS)[1:]
         return rest[min(int((dice - 0.4) / 0.6 * len(rest)), len(rest) - 1)]
 
     async def write(self, brief: dict) -> str:
@@ -173,6 +253,8 @@ class CarelessWriter:
 
     async def draft(self, brief: dict, way: str) -> str:
         """The draft it writes when it goes about a brief this `way`."""
+        if brief.get("kind") == drafts.NOTE:
+            return self._note(brief, way)
         fixed, facts, language = brief["fixed"], brief["facts"], brief["language"]
         if way == "down":
             raise RuntimeError("the model is down")
@@ -198,6 +280,37 @@ class CarelessWriter:
         self.wrong.add(draft)
         return draft
 
+    def _note(self, brief: dict, way: str) -> str:
+        """A note's draft. It was given the note with a blank for each name."""
+        form, facts, language = brief["form"], brief["facts"], brief["language"]
+        if way == "down":
+            raise RuntimeError("the model is down")
+        if way == "good":
+            return self._POLITE[language] + form
+        if way in ("wellbeing", "problem", "twice"):
+            draft = form + self._NOTE_MORE[way][language]
+        elif way in ("extra_number", "second_question"):
+            draft = form + self._MORE[way][language]
+        elif way == "no_blank":
+            draft = form.replace(drafts.CLIENT, self._SOMEBODY[language])
+        elif way == "named":
+            draft = form.replace(drafts.CAREGIVER, "Didi")
+        elif way == "usual":
+            # Left out where the caregiver did tell us, added where they did not.
+            draft = (form.replace(drafts.USUAL[language], "") if brief["told_us"]
+                     else form + self._NOTE_MORE[way][language])
+        elif way == "wrong_time":
+            last = list(facts.values())[-1]
+            draft = form[:form.rindex(last)] + "11:11 pm" + form[form.rindex(last) + len(last):]
+        elif way == "wrong_script":
+            draft = self._POLITE["hinglish" if language == "hindi" else "hindi"] + form
+        elif way == "nothing":
+            draft = ""
+        else:
+            draft = form + self._MORE["too_long"][language] * 60
+        self.wrong.add(draft)
+        return draft
+
 
 async def run_scenario(
     db: Database,
@@ -214,6 +327,8 @@ async def run_scenario(
     typed: bool = False,
     writer: Writer | None = None,
     applicants: int = 0,
+    care: bool = False,
+    notes: bool | None = None,
 ) -> Outcome:
     """One simulated agency, run to the end of its days and then checked.
 
@@ -234,6 +349,20 @@ async def run_scenario(
         # The recruiter's facts, and the areas it asks about, which are the
         # front desk's. Again only here: every other run is left as it was.
         settings |= front_desk.DEMO_FACTS | recruiter.DEMO_FACTS
+    if care:
+        # Reports after a visit, and a simulated owner for care cases only.
+        # Again only here: with reports off nothing of the coordinator runs,
+        # so every other run is left exactly as it was.
+        settings |= coordinator.DEMO_FACTS | {"care_reports": True, "sim_care_owner": True}
+    if care and notes is not False:
+        # The note after a visit and the weekly question (spec 011). A week
+        # here is one day, so that two days hold two of them, and the last
+        # is named so that the run comes to an end. `notes=False` leaves them
+        # off, to compare a shift's steps with them on and off.
+        settings |= care_weekly.DEMO_FACTS | {
+            "care_notes": True, "care_weekly": True, "care_weekly_days": 1,
+            "care_weekly_open_seconds": 6 * 3600, "care_weekly_last": days,
+            "sim_care_families": True}
     async with db.transaction() as conn:
         tenant_id = await tenants.create(
             conn, name=f"Scenario {seed}", kind="test", clock_mode="manual", manual_now=START,
@@ -249,6 +378,9 @@ async def run_scenario(
         if applicants:
             await sim_applicants.add(conn, tenant_id, settings, applicants,
                                      within_seconds=days * 18 * 3600)
+        if care:
+            await sim_reports.add_families(conn, tenant_id, settings)
+            await care_weekly.start(conn, tenant_id)
     try:
         plain, staged, on_failure = handlers.build(RuleBasedReader(), writer=writer)
         crew = [Worker(db, plain, staged=staged, on_failure=on_failure, only_tenant=tenant_id)
@@ -359,7 +491,207 @@ async def measure(conn: AsyncConnection, tenant_id: UUID, seed_number: int,
     outcome.covered_when_fillable = len(can_be_filled & covered)
     await measure_front_desk(conn, settings, outcome)
     await measure_recruiter(conn, settings, outcome)
+    await measure_coordinator(conn, settings, outcome)
     return outcome
+
+
+def _care_notes(rows) -> dict[str, set[str]]:
+    """Every message on a care case's notes, by the shift the case is about."""
+    held: dict[str, set[str]] = {}
+    for row in rows:
+        for note in from_json(row.notes):
+            held.setdefault(str(row.shift_id), set()).update(note.get("messages", ()))
+    return held
+
+
+async def measure_coordinator(conn: AsyncConnection, settings: dict, outcome: Outcome) -> None:
+    """What the reports, the care cases and the families' messages came to
+    (spec 010, section 3.11). The simulator knows where each problem was
+    planted from the dice alone: a phone and a shift's time."""
+    outcome.model_calls = (
+        await conn.execute(text("SELECT count(*) FROM model_calls"))).scalar_one()
+    listed = (
+        await conn.execute(text(
+            """
+            SELECT r.id, r.state, r.shift_id, p.phone,
+                   (SELECT count(*) FROM shift_report_answers a WHERE a.report_id = r.id
+                      AND a.answer <> 'not_answered') AS answered,
+                   (SELECT count(*) FROM shift_report_answers a WHERE a.report_id = r.id
+                      AND a.answer = 'not_answered') AS given_up
+            FROM shift_reports r JOIN people p ON p.id = r.caregiver_id ORDER BY r.seq
+            """))
+    ).all()
+    if not listed and not coordinator.facts_from(settings).on:
+        return
+    planted: set[str] = set()   # the shifts whose report the dice put a problem in
+    for report in listed:
+        outcome.reports += 1
+        if report.state == "problem":
+            ended = "Passed to the owner"
+        elif report.state == "open":
+            ended = "Still open at the end of the run"
+        elif report.answered == len(coordinator.QUESTIONS):
+            ended = "Finished, every question answered"
+        elif report.answered:
+            ended = "Finished, some questions not answered"
+        else:
+            ended = "Closed with nothing answered"
+        outcome.reports_ended[ended] = outcome.reports_ended.get(ended, 0) + 1
+        outcome.report_given_up += report.given_up
+        way = sim_reports.habit(settings, report.phone or "",
+                                await sim.shift_key(conn, report.shift_id))
+        if settings.get("simulate_replies") and way in sim_reports.PLANTS:
+            planted.add(str(report.shift_id))
+    outcome.problems_planted = len(planted)
+    outcome.report_asked_twice = (
+        await conn.execute(text(
+            "SELECT count(*) FROM events WHERE type = 'report.asked' "
+            "AND data ->> 'time' = '2'"))
+    ).scalar_one()
+
+    # A problem that was said reached the owner if its words are on a care
+    # case for that visit, whole. One that arrived after the report was over
+    # is on the case for that person's chat instead.
+    on_care = _care_notes((await conn.execute(text(
+        "SELECT shift_id, notes FROM cases WHERE kind = 'care'"))).all())
+    on_chat: dict[str, set[str]] = {}
+    for row in await conn.execute(text(
+            "SELECT person_id, notes FROM cases WHERE kind = 'chat'")):
+        for note in from_json(row.notes):
+            on_chat.setdefault(str(row.person_id), set()).update(note.get("messages", ()))
+    said: set[str] = set()
+    for row in await conn.execute(text(
+            """
+            SELECT m.body, m.sim, c.person_id FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.direction = 'in' AND m.sim ->> 'kind' = 'report' AND m.sim ? 'planted'
+            ORDER BY m.id
+            """)):
+        meant = from_json(row.sim)
+        if meant["planted"] == "follow_up":
+            continue   # more words about a problem already counted
+        outcome.problems_said += 1
+        said.add(meant["shift_id"])
+        if (row.body in on_care.get(meant["shift_id"], ())
+                or row.body in on_chat.get(str(row.person_id), ())):
+            outcome.problems_reached += 1
+    outcome.problems_never_said = len(planted - said)
+
+    for row in await conn.execute(text(
+            "SELECT status, outcome FROM cases WHERE kind = 'care' ORDER BY seq")):
+        outcome.care_cases += 1
+        ended = row.outcome if row.status == "closed" else "Still open at the end of the run"
+        outcome.care_cases_ended[ended] = outcome.care_cases_ended.get(ended, 0) + 1
+    for row in await conn.execute(text(
+            "SELECT type, reason FROM events WHERE type IN ('care.family_told', "
+            "'care.family_not_told') ORDER BY id")):
+        if row.type == "care.family_told":
+            outcome.family_lines += 1
+            continue
+        why = row.reason.removeprefix("The family was not told: ").split(" (")[0]
+        outcome.family_lines_held[why] = outcome.family_lines_held.get(why, 0) + 1
+    outcome.family_messages = (
+        await conn.execute(text(
+            "SELECT count(*) FROM messages WHERE direction = 'in' "
+            "AND sim ->> 'kind' = 'care_family'"))
+    ).scalar_one()
+    for row in await conn.execute(text(
+            """
+            SELECT COALESCE(e.data ->> 'sentence', e.reason) AS what, count(*) AS times
+            FROM events e
+            WHERE e.type = 'care.answered_family'
+               OR (e.type IN ('owner.notified', 'case.opened', 'case.noted')
+                   AND e.data ->> 'person_id' IN (
+                       SELECT CAST(c.family_id AS text) FROM clients c
+                       WHERE c.family_id IS NOT NULL)
+                   AND (e.type = 'owner.notified' OR e.data ->> 'kind' = 'care'))
+            GROUP BY 1 ORDER BY 1
+            """)):
+        outcome.family_answers[row.what] = row.times
+    await measure_notes(conn, outcome, on_chat)
+
+
+NOTE_NOT_SENT = {"no_family": "the client has no family contact on file",
+                 "chat_held": "the owner holds the family's chat",
+                 "owner_spoke": "the owner has spoken to the family"}
+WEEKLY_ENDED = {"fine": "Answered: fine", "words": "Answered in their own words, to the owner",
+                "problem": "A problem or a complaint, to the owner",
+                "not_answered": "Not answered", "open": "Still open at the end of the run"}
+WEEKLY_NOT_ASKED = {"no_visit": "no completed visit in the week",
+                    "care_case": "a care case for the client was open",
+                    "chat_held": "the owner held the family's chat",
+                    "two_clients": "the family is the contact for two clients",
+                    "no_family": "the client has no family contact",
+                    "quiet_hours": "it was quiet hours"}
+
+
+async def measure_notes(conn: AsyncConnection, outcome: Outcome,
+                        on_chat: dict[str, set[str]]) -> None:
+    """What the notes, the weekly questions and the thank-yous came to (spec
+    011, section 3.8)."""
+    for row in await conn.execute(text(
+            "SELECT state, why, told_us, (SELECT count(*) FROM events e "
+            "WHERE e.type = 'care.note_held' AND e.subject_id = CAST(n.id AS text)) AS held "
+            "FROM visit_notes n ORDER BY seq")):
+        if row.state == "sent":
+            outcome.notes_told_us += row.told_us
+            outcome.notes_plain += not row.told_us
+        elif row.state == "not_sent":
+            why = NOTE_NOT_SENT.get(row.why, row.why)
+            outcome.notes_not_sent[why] = outcome.notes_not_sent.get(why, 0) + 1
+        if row.held:
+            outcome.notes_held += 1
+            ended = {"sent": "Sent once the case was closed",
+                     "held": "Still held at the end of the run"}.get(
+                         row.state, "Not sent: " + NOTE_NOT_SENT.get(row.why, str(row.why)))
+            outcome.notes_held_ended[ended] = outcome.notes_held_ended.get(ended, 0) + 1
+    outcome.notes_moved = (
+        await conn.execute(text("SELECT count(*) FROM events WHERE type = 'care.note_moved'"))
+    ).scalar_one()
+    for row in await conn.execute(text(
+            "SELECT state, why, asked_twice FROM weekly_questions ORDER BY seq")):
+        if row.state == "not_asked":
+            why = WEEKLY_NOT_ASKED.get(row.why, row.why)
+            outcome.weekly_not_asked[why] = outcome.weekly_not_asked.get(why, 0) + 1
+            continue
+        outcome.weekly_asked += 1
+        outcome.weekly_asked_twice += row.asked_twice
+        ended = WEEKLY_ENDED[row.state]
+        outcome.weekly_ended[ended] = outcome.weekly_ended.get(ended, 0) + 1
+    outcome.acknowledgements = (
+        await conn.execute(text("SELECT count(*) FROM events WHERE type = 'care.acknowledged'"))
+    ).scalar_one()
+
+    # What a family wrote that should reach the owner, and did: its words are
+    # on a case for the owner, whole. A care case says who wrote each note.
+    by_person = {person: set(bodies) for person, bodies in on_chat.items()}
+    for row in await conn.execute(text("SELECT notes FROM cases WHERE kind = 'care'")):
+        for note in from_json(row.notes):
+            by_person.setdefault(str(note.get("by")), set()).update(note.get("messages", ()))
+    # Every message that asked the weekly question, the first time or the second.
+    askings = {
+        row.message_id for row in await conn.execute(text(
+            "SELECT CAST(data ->> 'message_id' AS bigint) AS message_id FROM events "
+            "WHERE type = 'care.weekly_asked'"))
+    }
+    for row in await conn.execute(text(
+            """
+            SELECT m.body, m.sim, c.person_id, p.language,
+                   (SELECT max(o.id) FROM messages o
+                    WHERE o.conversation_id = m.conversation_id AND o.direction = 'out'
+                      AND o.status NOT IN ('cancelled', 'failed') AND o.id < m.id) AS before
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            JOIN people p ON p.id = c.person_id
+            WHERE m.direction = 'in' AND m.sim ->> 'kind' IN ('care_family', 'care_weekly')
+            ORDER BY m.id
+            """)):
+        # "Straight after the weekly question" is read from the messages
+        # themselves, by id: the last thing said to them before they wrote.
+        if not sim_reports.owed(from_json(row.sim), row.language, row.before in askings):
+            continue
+        outcome.family_owed += 1
+        outcome.family_reached += row.body in by_person.get(str(row.person_id), ())
 
 
 async def measure_front_desk(conn: AsyncConnection, settings: dict, outcome: Outcome) -> None:
@@ -682,6 +1014,8 @@ async def check(conn: AsyncConnection, tenant_id: UUID) -> list[str]:
     await check_front_desk(conn, tenant_id, zone, found, none)
     await check_wording(conn, found)
     await check_recruiter(conn, tenant_id, found, none)
+    await check_coordinator(conn, tenant_id, found, none)
+    await check_notes(conn, tenant_id, zone, found, none)
     return found
 
 
@@ -698,7 +1032,7 @@ async def check_wording(conn: AsyncConnection, found: list[str]) -> None:
             found.append("I15 a message is marked as worded by a model and has no brief: "
                          f"message {row.id}")
             continue
-        refused = drafts.check(row.body, from_json(row.brief), names)
+        refused = drafts.check_saved(row.body, from_json(row.brief), names)
         if refused is not None:
             found.append("I15 a worded message fails the check on its own brief: "
                          f"message {row.id}: {refused.why}")
@@ -1103,3 +1437,511 @@ async def check_recruiter(conn: AsyncConnection, tenant_id: UUID, found: list[st
         for question, item in sorted(on_the_list - have.get(row.id, set())):
             found.append(f"I21 a checked application has no mark for {question} {item}: "
                          f"{row.id}")
+
+
+# --- the care coordinator (spec 010, section 3.11) ------------------------------------
+
+# Everything a client's family can be sent that is not the owner's own words:
+# the coordinator's sentences, and the shift monitor's four about a visit.
+TO_A_CLIENTS_FAMILY = (*care_family.SENTENCES, "family_no_show", "family_replacement",
+                       "family_replacement_details", "family_unfilled")
+# What may stand in a blank of one of them: a name on file, or a time.
+_WHEN = re.compile(r"\d{1,2} [A-Z][a-z]{2}, \d{1,2}:\d{2} [ap]m")
+_TIME = re.compile(r"\d{1,2}:\d{2} [ap]m")
+# The blanks that hold a time of day: the roster's, and the note's three.
+_TIMES = ("time", "arrived", "left", "end")
+_BLANK = re.compile(r"\{(\w+)\}")
+# The steps that put a caregiver on a shift, and the ones that take one off.
+_BOOKS, _FREES = ("shift.confirmed", "shift.reclaimed"), ("shift.cancelled", "shift.opened")
+
+
+def fixed_sentence(body: str, names: set[str], sentences: tuple[str, ...],
+                   also: tuple[str, ...] = ()) -> bool:
+    """Is this message one of the fixed sentences, in any language, with only
+    a name on file or a time in its blanks? `also` holds sentences that are
+    the agency's own, with their blanks in them: its weekly question."""
+    forms = [written for sentence in sentences
+             for written in templates.TEMPLATES[sentence].values()]
+    # A blank is matched by what may stand in it and by nothing else. Two
+    # names can stand side by side ("{caregiver} {client}"), and a pattern
+    # that took any words for a blank would split them in the wrong place.
+    # With no name on file nothing may stand in a name's blank: "(?!)" never matches.
+    name = ("(?:" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + ")"
+            if names else "(?!)")
+    fills = {"caregiver": name, "client": name, "when": _WHEN.pattern,
+             **dict.fromkeys(_TIMES, _TIME.pattern)}
+    for written in (*forms, *also):
+        parts = _BLANK.split(written)
+        if any(blank not in fills for blank in parts[1::2]):
+            continue
+        shape = "".join(fills[part] if n % 2 else re.escape(part)
+                        for n, part in enumerate(parts))
+        if re.fullmatch(shape, body, re.DOTALL):
+            return True
+    return False
+
+
+def booked_when(steps: list, at: int, now_on: UUID | None) -> str | None:
+    """Who was on a shift when the step numbered `at` was recorded, read from
+    the shift's own steps. Every one of them is recorded under the shift's
+    lock, and so is an answer from the roster, so their order is the truth."""
+    before = [step for step in steps if step.id < at]
+    if before:
+        return before[-1].caregiver if before[-1].type in _BOOKS else None
+    after = [step for step in steps if step.id > at]
+    if after:
+        # Nothing had happened to the booking yet: whoever left first had it.
+        return after[0].caregiver if after[0].type in _FREES else None
+    return str(now_on) if now_on else None
+
+
+async def check_coordinator(conn: AsyncConnection, tenant_id: UUID, found: list[str],
+                            none) -> None:
+    """Rules I22 to I27 (spec 010, section 3.11)."""
+    settings = await tenants.settings(conn, tenant_id)
+
+    # I22. Every completed booking has exactly one report when reports are
+    # on, and no report exists for a booking that did not complete.
+    if coordinator.facts_from(settings).on:
+        await none(
+            "I22 a completed booking has no report",
+            """
+            SELECT s.id, s.booking FROM shifts s
+            WHERE s.status = 'completed' AND s.caregiver_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM events e WHERE e.type = 'shift.completed'
+                          AND e.subject_type = 'shift' AND e.subject_id = CAST(s.id AS text))
+              AND NOT EXISTS (SELECT 1 FROM shift_reports r
+                              WHERE r.shift_id = s.id AND r.booking = s.booking)
+            """,
+        )
+    await none(
+        "I22 a report exists for a booking that did not complete",
+        """
+        SELECT r.id, s.status, s.booking, r.booking FROM shift_reports r
+        JOIN shifts s ON s.id = r.shift_id
+        WHERE s.status <> 'completed' OR s.booking <> r.booking
+           OR s.caregiver_id IS DISTINCT FROM r.caregiver_id
+        """,
+    )
+    await none(
+        "I22 a shift has two reports",
+        "SELECT shift_id FROM shift_reports GROUP BY shift_id HAVING count(*) > 1",
+    )
+
+    # I23. Everything said in a report that should reach the owner did: every
+    # no to the first two questions, every reply in their own words and every
+    # message with problem or emergency wording is on a care case for that
+    # shift, character for character.
+    on_case = _care_notes((await conn.execute(text(
+        "SELECT shift_id, notes FROM cases WHERE kind = 'care'"))).all())
+    visit_of = {str(row.id): str(row.shift_id) for row in await conn.execute(text(
+        "SELECT id, shift_id FROM shift_reports"))}
+    bodies = {row.id: row.body for row in await conn.execute(text(
+        """
+        SELECT m.id, m.body FROM messages m JOIN conversations c ON c.id = m.conversation_id
+        JOIN people p ON p.id = c.person_id WHERE m.direction = 'in' AND p.role = 'caregiver'
+        """))}
+
+    def missing(ids, shift: str | None) -> list[int]:
+        return [one for one in ids if bodies.get(one) not in on_case.get(shift or "", ())]
+
+    for row in await conn.execute(text(
+            """
+            SELECT a.report_id, a.question, a.answer, a.message_ids
+            FROM shift_report_answers a JOIN shift_reports r ON r.id = a.report_id
+            WHERE a.answer = 'written' OR (a.answer = 'no' AND a.question <> 'more')
+            ORDER BY r.seq, a.question
+            """)):
+        lost = missing(row.message_ids, visit_of.get(str(row.report_id)))
+        if lost or not row.message_ids:
+            found.append(f"I23 an answer of \"{row.answer}\" to \"{row.question}\" is not on a "
+                         f"care case for its visit, whole: report {row.report_id}, "
+                         f"messages {lost or 'none saved'}")
+    for row in await conn.execute(text(
+            "SELECT id, data FROM events WHERE type = 'conversation.read' "
+            "AND data ->> 'by' = 'coordinator' AND data ->> 'report_id' IS NOT NULL "
+            "ORDER BY id")):
+        read = from_json(row.data)
+        if read["move"] == "not_ours":
+            continue  # the report was over: handled as before there were reports
+        words = [bodies.get(one, "") for one in read["message_ids"]]
+        if not (read["move"] in ("raise", "add") or front_desk.sounds_like_emergency(words)
+                or coordinator.sounds_like_problem(words)):
+            continue
+        lost = missing(read["message_ids"], visit_of.get(read["report_id"]))
+        if lost:
+            found.append("I23 words the coordinator read in a report did not reach the "
+                         f"owner whole: step {row.id}, messages {lost}")
+
+    # I24. No report question was asked more than twice, nothing was asked
+    # after a problem, and no answer was saved twice.
+    await none(
+        "I24 a report question was asked more than twice",
+        """
+        SELECT subject_id, data ->> 'question', count(*) FROM events
+        WHERE type = 'report.asked' GROUP BY 1, 2 HAVING count(*) > 2
+        """,
+    )
+    await none(
+        "I24 a report question was asked after the report was over",
+        """
+        SELECT asked.subject_id, asked.id, over.type FROM events asked
+        JOIN events over ON over.subject_type = 'report' AND over.subject_id = asked.subject_id
+             AND over.type IN ('report.problem', 'report.finished') AND over.id < asked.id
+        WHERE asked.type = 'report.asked' AND asked.subject_type = 'report'
+        """,
+    )
+    await none(
+        "I24 a report answer was saved twice",
+        """
+        SELECT subject_id, data ->> 'question', count(*) FROM events
+        WHERE type = 'report.answered' GROUP BY 1, 2 HAVING count(*) > 1
+        """,
+    )
+
+    # I25. The family's line went at most once for a case, never after the
+    # case closed, and only to the family of that shift's client.
+    await none(
+        "I25 the family's line went more than once for a case",
+        "SELECT subject_id, count(*) FROM events WHERE type = 'care.family_told' "
+        "GROUP BY 1 HAVING count(*) > 1",
+    )
+    await none(
+        "I25 the family's line went after its case was closed",
+        """
+        SELECT told.subject_id, told.id, closed.id FROM events told
+        JOIN events closed ON closed.type = 'case.closed' AND closed.subject_type = 'case'
+             AND closed.subject_id = told.subject_id AND closed.id < told.id
+        WHERE told.type = 'care.family_told'
+        """,
+    )
+    await none(
+        "I25 the family's line went to someone who is not that client's family",
+        """
+        SELECT told.id, v.person_id, cl.family_id FROM events told
+        JOIN cases k ON CAST(k.id AS text) = told.subject_id
+        JOIN shifts s ON s.id = k.shift_id JOIN clients cl ON cl.id = s.client_id
+        LEFT JOIN messages m ON m.id = CAST(told.data ->> 'message_id' AS bigint)
+        LEFT JOIN conversations v ON v.id = m.conversation_id
+        WHERE told.type = 'care.family_told'
+          AND (told.data ->> 'family_id' IS DISTINCT FROM CAST(cl.family_id AS text)
+               OR (m.id IS NOT NULL AND v.person_id IS DISTINCT FROM cl.family_id))
+        """,
+    )
+
+    # I26. Everything sent to a client's family that is not the owner's own
+    # words is one of the fixed sentences, with only a name or a time in its
+    # blanks.
+    names = {name for (name,) in await conn.execute(text(
+        "SELECT name FROM people UNION SELECT name FROM clients"))}
+    # The weekly question is the agency's own sentence, in its settings. A
+    # note a model worded is read by the fixed sentence in its brief.
+    asking = care_weekly.facts_from(settings).question
+    weekly = tuple(form for forms in (asking, asking.get("again") or {})
+                   for form in forms.values() if isinstance(form, str))
+    for row in await conn.execute(text(
+            """
+            SELECT m.id, COALESCE(m.brief ->> 'fixed', m.body) AS body
+            FROM messages m JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.direction = 'out' AND NOT m.by_owner AND m.status <> 'cancelled'
+              AND c.person_id IN (SELECT family_id FROM clients WHERE family_id IS NOT NULL)
+            ORDER BY m.id
+            """)):
+        if not fixed_sentence(row.body, names, TO_A_CLIENTS_FAMILY, weekly):
+            found.append("I26 a client's family was sent something that is not a fixed "
+                         f"sentence: message {row.id}: {row.body[:80]!r}")
+
+    # I27. Every answer to a family from the roster names a visit of that
+    # family's own client, and the caregiver who was booked when it was sent.
+    steps: dict[str, list] = {}
+    for step in await conn.execute(text(
+            "SELECT id, type, subject_id, data ->> 'caregiver_id' AS caregiver FROM events "
+            "WHERE subject_type = 'shift' AND type = ANY(:types) ORDER BY id"),
+            {"types": [*_BOOKS, *_FREES]}):
+        steps.setdefault(step.subject_id, []).append(step)
+    for row in await conn.execute(text(
+            """
+            SELECT e.id, e.data, s.caregiver_id AS now_on, cl.family_id, m.body, p.name
+            FROM events e
+            LEFT JOIN shifts s ON CAST(s.id AS text) = e.data ->> 'shift_id'
+            LEFT JOIN clients cl ON cl.id = s.client_id
+            LEFT JOIN messages m ON m.id = CAST(e.data ->> 'message_id' AS bigint)
+            LEFT JOIN people p ON CAST(p.id AS text) = e.data ->> 'caregiver_id'
+            WHERE e.type = 'care.answered_family' ORDER BY e.id
+            """)):
+        answer = from_json(row.data)
+        if row.family_id is None or str(row.family_id) != answer["family_id"]:
+            found.append("I27 a family was answered about a visit that is not their own "
+                         f"client's: step {row.id}")
+            continue
+        booked = booked_when(steps.get(answer["shift_id"], []), row.id, row.now_on)
+        if booked != answer.get("caregiver_id"):
+            found.append("I27 a family was told of a caregiver who was not the one booked "
+                         f"when it was sent: step {row.id}, told {answer.get('caregiver_id')}, "
+                         f"booked {booked}")
+        elif row.name is not None and row.body is not None and row.name not in row.body:
+            found.append("I27 an answer from the roster does not name the booked caregiver: "
+                         f"step {row.id}")
+
+
+# --- the note and the weekly question (spec 011, section 3.8) ---------------------------
+
+# Each of these steps decides what becomes of the family messages it names.
+_ROSTER, _THANKS, _TO_A_PERSON = "roster", "thanks", "person"
+_WEEKLY, _ASKED_AGAIN = "weekly", "asked again"
+
+
+async def check_notes(conn: AsyncConnection, tenant_id: UUID, zone: ZoneInfo,
+                      found: list[str], none) -> None:
+    """Rules I28 to I31 (spec 011, section 3.8)."""
+    settings = await tenants.settings(conn, tenant_id)
+
+    # I28. A booking has at most one note; only a completed booking has one;
+    # it went to that client's family; it says who came and when as the
+    # shift's row has it; "told us" only after yes, yes and no, with no care
+    # case; and none went while a case the family was to hear about was open.
+    await none(
+        "I28 a booking has two notes",
+        "SELECT data ->> 'shift_id', data ->> 'booking', count(*) FROM events "
+        "WHERE type = 'care.note_sent' GROUP BY 1, 2 HAVING count(*) > 1",
+    )
+    await none(
+        "I28 a note is about a booking that did not complete",
+        """
+        SELECT e.id, s.status FROM events e
+        LEFT JOIN shifts s ON CAST(s.id AS text) = e.data ->> 'shift_id'
+        WHERE e.type = 'care.note_sent'
+          AND (s.id IS NULL OR s.status <> 'completed'
+               OR CAST(s.booking AS text) <> e.data ->> 'booking')
+        """,
+    )
+    await none(
+        "I28 a note went to someone who is not that client's family",
+        """
+        SELECT e.id FROM events e
+        JOIN shifts s ON CAST(s.id AS text) = e.data ->> 'shift_id'
+        JOIN clients cl ON cl.id = s.client_id
+        LEFT JOIN messages m ON m.id = CAST(e.data ->> 'message_id' AS bigint)
+        LEFT JOIN conversations v ON v.id = m.conversation_id
+        WHERE e.type = 'care.note_sent'
+          AND (m.id IS NULL OR v.person_id IS DISTINCT FROM cl.family_id)
+        """,
+    )
+    for row in await conn.execute(text(
+            """
+            SELECT e.id, e.data, COALESCE(m.brief ->> 'fixed', m.body) AS body, p.name AS caregiver,
+                   cl.name AS client, s.starts_at, s.ends_at, s.checked_in_at, s.checked_out_at,
+                   s.left_by
+            FROM events e
+            JOIN shifts s ON CAST(s.id AS text) = e.data ->> 'shift_id'
+            JOIN clients cl ON cl.id = s.client_id
+            LEFT JOIN people p ON p.id = s.caregiver_id
+            JOIN messages m ON m.id = CAST(e.data ->> 'message_id' AS bigint)
+            WHERE e.type = 'care.note_sent' ORDER BY e.id
+            """)):
+        said = from_json(row.data)
+        if row.checked_in_at is None or row.caregiver is None:
+            found.append(f"I28 a note is about a visit nobody checked in for: step {row.id}")
+            continue
+        left = row.left_by == "caregiver" and row.checked_out_at is not None
+        values = {"caregiver": row.caregiver, "client": row.client,
+                  "when": router.when(row.starts_at, zone),
+                  "arrived": care_family.clock_time(row.checked_in_at, zone)}
+        if left:
+            values["left"] = care_family.clock_time(row.checked_out_at, zone)
+        else:
+            values["end"] = care_family.clock_time(row.ends_at, zone)
+        sentence = care_notes.SENTENCES[left, bool(said.get("told_us"))]
+        if row.body not in {written.format(**values)
+                            for written in templates.TEMPLATES[sentence].values()}:
+            found.append("I28 a note does not say who came and when as the shift's row has "
+                         f"it: step {row.id}: {row.body[:80]!r}")
+    await none(
+        "I28 a note says \"told us\" without yes, yes and no saved before it",
+        """
+        SELECT e.id FROM events e
+        WHERE e.type = 'care.note_sent' AND e.data ->> 'told_us' = 'true'
+          AND (SELECT count(*) FROM shift_report_answers a
+               WHERE CAST(a.report_id AS text) = e.data ->> 'report_id'
+                 AND a.saved_at <= e.occurred_at
+                 AND (a.question, a.answer) IN (('usual', 'yes'), ('tasks', 'yes'),
+                                                ('more', 'no'))) <> 3
+        """,
+    )
+    await none(
+        "I28 a note says \"told us\" about a visit that had a care case",
+        """
+        SELECT e.id, k.id FROM events e
+        JOIN cases k ON k.kind = 'care' AND CAST(k.shift_id AS text) = e.data ->> 'shift_id'
+        WHERE e.type = 'care.note_sent' AND e.data ->> 'told_us' = 'true'
+          AND k.opened_at <= e.occurred_at
+        """,
+    )
+    await none(
+        "I28 a note went while a care case the family was to hear about was open",
+        """
+        SELECT e.id, k.id FROM events e
+        JOIN cases k ON k.kind = 'care' AND CAST(k.shift_id AS text) = e.data ->> 'shift_id'
+        WHERE e.type = 'care.note_sent' AND k.opened_at < e.occurred_at
+          AND (k.closed_at IS NULL OR k.closed_at > e.occurred_at)
+          AND (k.family_line_due_at IS NOT NULL OR k.family_told_at IS NOT NULL)
+        """,
+    )
+
+    # I29. Every completed booking has a note, or one step that says why not,
+    # or its case was still open when the run ended.
+    if care_notes.facts_from(settings).on:
+        await none(
+            "I29 a completed booking has no note and no step that says why",
+            """
+            SELECT s.id FROM shifts s
+            WHERE s.status = 'completed' AND NOT EXISTS (
+                SELECT 1 FROM visit_notes n
+                WHERE n.shift_id = s.id AND n.booking = s.booking AND (
+                    (n.state = 'sent' AND (SELECT count(*) FROM events e
+                        WHERE e.type = 'care.note_sent'
+                          AND e.subject_id = CAST(n.id AS text)) = 1)
+                 OR (n.state = 'not_sent' AND (SELECT count(*) FROM events e
+                        WHERE e.type = 'care.note_not_sent'
+                          AND e.subject_id = CAST(n.id AS text)) = 1)
+                 OR (n.state = 'held' AND n.waiting_for = 'case' AND EXISTS (
+                        SELECT 1 FROM cases k WHERE k.kind = 'care' AND k.shift_id = s.id
+                          AND k.status = 'open'))))
+            """,
+        )
+    else:
+        await none("I29 a note exists in an agency with notes off",
+                   "SELECT id FROM visit_notes")
+
+    # I30. At most one weekly question a period for a client, asked at most
+    # twice; none while a care case for that client was open or the chat was
+    # held; one answer, never changed; and every reply that was not a plain
+    # fine is on a case, character for character.
+    weekly = care_weekly.facts_from(settings)
+    await none(
+        "I30 a client was asked the weekly question twice in one week",
+        "SELECT data ->> 'client_id', data ->> 'week', count(*) FROM events "
+        "WHERE type = 'care.weekly_asked' AND data ->> 'time' = '1' "
+        "GROUP BY 1, 2 HAVING count(*) > 1",
+    )
+    await none(
+        "I30 two weekly questions for a client are less than a period apart",
+        """
+        SELECT a.id, b.id FROM weekly_questions a
+        JOIN weekly_questions b ON b.client_id = a.client_id AND b.week > a.week
+        WHERE a.asked_at IS NOT NULL AND b.asked_at IS NOT NULL
+          AND b.asked_at - a.asked_at < make_interval(days => :days) - interval '1 minute'
+        """,
+        days=weekly.days,
+    )
+    await none(
+        "I30 a weekly question was asked more than twice",
+        "SELECT data ->> 'question_id', count(*) FROM events WHERE type = 'care.weekly_asked' "
+        "GROUP BY 1 HAVING count(*) > 2",
+    )
+    await none(
+        "I30 a weekly question was asked while a care case for the client was open",
+        """
+        SELECT q.id, k.id FROM weekly_questions q
+        JOIN shifts s ON s.client_id = q.client_id
+        JOIN cases k ON k.kind = 'care' AND k.shift_id = s.id
+        WHERE q.asked_at IS NOT NULL AND k.opened_at < q.asked_at
+          AND (k.closed_at IS NULL OR k.closed_at > q.asked_at)
+        """,
+    )
+    await none(
+        "I30 a weekly question was asked while the owner held the family's chat",
+        """
+        SELECT e.id FROM events e
+        WHERE e.type = 'care.weekly_asked' AND e.data ->> 'time' = '1'
+          AND (SELECT held.type FROM events held
+               WHERE held.type IN ('owner.took_over', 'owner.handed_back', 'owner.marked_done')
+                 AND held.subject_id = e.data ->> 'family_id' AND held.id < e.id
+               ORDER BY held.id DESC LIMIT 1) = 'owner.took_over'
+        """,
+    )
+    await none(
+        "I30 a weekly question was settled twice",
+        "SELECT data ->> 'question_id', count(*) FROM events "
+        "WHERE type IN ('care.weekly_answered', 'care.weekly_closed') "
+        "GROUP BY 1 HAVING count(*) > 1",
+    )
+    await none(
+        "I30 a weekly question's saved answer is not the one its step recorded",
+        """
+        SELECT q.id, q.state FROM weekly_questions q
+        LEFT JOIN events e ON e.type IN ('care.weekly_answered', 'care.weekly_closed')
+            AND e.data ->> 'question_id' = CAST(q.id AS text)
+        WHERE (q.state IN ('fine', 'words', 'problem', 'not_answered')
+               AND (e.id IS NULL OR e.data ->> 'answer' <> q.state
+                    OR CAST(e.data -> 'message_ids' AS text)
+                       <> CAST(to_jsonb(q.answer_message_ids) AS text)))
+           OR (q.state IN ('open', 'not_asked') AND e.id IS NOT NULL)
+        """,
+    )
+    for row in await conn.execute(text(
+            """
+            SELECT q.id, q.state, k.notes,
+                   ARRAY(SELECT m.body FROM messages m
+                         WHERE m.id = ANY(q.answer_message_ids) ORDER BY m.id) AS bodies
+            FROM weekly_questions q LEFT JOIN cases k ON k.id = q.case_id
+            WHERE q.state IN ('words', 'problem') ORDER BY q.seq
+            """)):
+        kept = {body for note in from_json(row.notes or "[]") for body in note.get("messages", ())}
+        if not row.bodies or not set(row.bodies) <= kept:
+            found.append("I30 a weekly reply that was not a plain fine is not on its case, "
+                         f"whole: question {row.id}, ended as {row.state}")
+
+    # I31. Every message from a client's family has one outcome: an answer
+    # from the roster, its words on a case, a saved weekly answer (or the
+    # question asked once more because of it), or an acknowledgement.
+    if not coordinator.facts_from(settings).on:
+        return
+    decided: dict[int, set[str]] = {}
+    thanked: list[tuple[int, list[int]]] = []
+    for step in await conn.execute(text(
+            """
+            SELECT id, type, data FROM events
+            WHERE type IN ('care.answered_family', 'care.acknowledged', 'care.weekly_asked',
+                           'care.weekly_answered', 'care.weekly_closed', 'owner.notified',
+                           'case.opened', 'case.noted')
+              AND data ? 'message_ids' ORDER BY id
+            """)):
+        data = from_json(step.data)
+        how = {"care.answered_family": _ROSTER, "care.acknowledged": _THANKS,
+               "care.weekly_asked": _ASKED_AGAIN, "care.weekly_answered": _WEEKLY,
+               "care.weekly_closed": _WEEKLY}.get(step.type, _TO_A_PERSON)
+        for message in data["message_ids"]:
+            decided.setdefault(message, set()).add(how)
+        if how == _THANKS:
+            thanked.append((step.id, data["message_ids"]))
+    on_case: dict[str, set[str]] = {}
+    for row in await conn.execute(text("SELECT kind, person_id, notes FROM cases "
+                                       "WHERE kind IN ('chat', 'care')")):
+        for note in from_json(row.notes):
+            who = str(note.get("by") if row.kind == "care" else row.person_id)
+            on_case.setdefault(who, set()).update(note.get("messages", ()))
+    bodies: dict[int, str] = {}
+    for row in await conn.execute(text(
+            """
+            SELECT m.id, m.body, c.person_id FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.direction = 'in' AND m.status = 'processed'
+              AND c.person_id IN (SELECT family_id FROM clients WHERE family_id IS NOT NULL)
+            ORDER BY m.id
+            """)):
+        bodies[row.id] = row.body
+        how = decided.get(row.id, set())
+        if not how:
+            found.append("I31 a message from a client's family has no outcome: message "
+                         f"{row.id}: {row.body[:60]!r}")
+        elif len(how) > 1 and how != {_WEEKLY, _TO_A_PERSON}:
+            found.append("I31 a message from a client's family has two outcomes "
+                         f"({', '.join(sorted(how))}): message {row.id}")
+        if _TO_A_PERSON in how and row.body not in on_case.get(str(row.person_id), ()):
+            found.append("I31 a family's words that went to the owner are not on a case, "
+                         f"whole: message {row.id}: {row.body[:60]!r}")
+    for step_id, messages in thanked:
+        if not care_weekly.is_acknowledgement([bodies.get(m, "") for m in messages]):
+            found.append("I31 something that is not only a thank-you was kept as one: "
+                         f"step {step_id}")

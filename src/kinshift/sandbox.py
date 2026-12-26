@@ -4,7 +4,18 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from kinshift import events, front_desk, jobs, recruiter, seed, shift_monitor, tenants
+from kinshift import (
+    care_notes,
+    care_weekly,
+    coordinator,
+    events,
+    front_desk,
+    jobs,
+    recruiter,
+    seed,
+    shift_monitor,
+    tenants,
+)
 from kinshift.config import Settings
 from kinshift.db import Database, set_tenant
 
@@ -42,6 +53,26 @@ async def create(db: Database, settings: Settings) -> tuple[UUID, str]:
                 "callback_lead_seconds": max(
                     front_desk.CALLBACK_LEAD_SECONDS, front_desk.SANDBOX_LEAD_REAL_SECONDS * scale
                 ),
+                # After a visit its caregiver is asked how it went (spec 010).
+                **coordinator.DEMO_FACTS,
+                "care_reports": True,
+                # An hour for the owner to read a care case is one real minute
+                # on a clock this fast. Three real minutes instead.
+                "care_family_line_seconds": max(
+                    coordinator.FAMILY_LINE_SECONDS,
+                    coordinator.SANDBOX_LINE_REAL_SECONDS * scale,
+                ),
+                # The note a family gets after a visit (spec 011). Half an
+                # hour for the report is thirty real seconds here: two real
+                # minutes instead, so a visitor can answer the three questions.
+                "care_notes": True,
+                "care_note_wait_seconds": max(
+                    care_notes.NOTE_WAIT_SECONDS, care_notes.SANDBOX_WAIT_REAL_SECONDS * scale
+                ),
+                # The weekly question. A sandbox rarely lives a week of its
+                # own clock, so the screen's demo call asks at once.
+                **care_weekly.DEMO_FACTS,
+                "care_weekly": True,
             },
             access_token=token,
             expires_at=datetime.now(UTC) + timedelta(seconds=settings.sandbox_ttl_seconds),
@@ -52,6 +83,7 @@ async def create(db: Database, settings: Settings) -> tuple[UUID, str]:
         # shift, and most demo cancellations ended with the owner being told.
         counts = await seed.seed_demo_agency(conn, tenant_id, clients=16)
         await shift_monitor.schedule_shift_timers(conn, tenant_id)
+        await care_weekly.start(conn, tenant_id)
         await events.record(
             conn,
             tenant_id,

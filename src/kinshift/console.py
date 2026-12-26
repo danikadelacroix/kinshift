@@ -14,7 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from kinshift import (
     applications,
+    care_notes,
+    care_weekly,
     cases,
+    coordinator,
     enquiries,
     events,
     front_desk,
@@ -22,7 +25,9 @@ from kinshift import (
     marks,
     owner,
     recruiter,
+    reports,
     shift_monitor,
+    tenants,
 )
 from kinshift.db import from_json
 
@@ -43,6 +48,7 @@ CLOSED_SHOWN = 10
 
 _CASES = """
     SELECT k.id, k.kind, k.status, k.reason, k.outcome, k.notes, k.opened_at, k.closed_at,
+           k.family_line_due_at, k.family_told_at,
            s.id AS shift_id, s.status AS shift_status, s.starts_at, s.ends_at,
            s.ends_at <= tenant_now(:t) AS ended,
            c.name AS client, COALESCE(c.prefs->>'area', c.pincode, '') AS area,
@@ -67,7 +73,7 @@ async def list_cases(conn: AsyncConnection, tenant_id: UUID, state: str) -> list
         text(_CASES + order),
         {"t": tenant_id, "n": CLOSED_SHOWN if state == "closed" else OPEN_SHOWN},
     )
-    return [_case(row) for row in rows]
+    return await _who_wrote(conn, [_case(row) for row in rows])
 
 
 async def one_case(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> dict:
@@ -76,7 +82,28 @@ async def one_case(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> dic
     ).first()
     if row is None:
         raise cases.NotFound("There is no such case.")
-    return _case(row)
+    return (await _who_wrote(conn, [_case(row)]))[0]
+
+
+async def _who_wrote(conn: AsyncConnection, listed: list[dict]) -> list[dict]:
+    """A care case's notes can be from the caregiver or from the family
+    (spec 010, section 3.8). Each says who wrote it, so a page has no id to
+    look up."""
+    ids = sorted({note["by"] for case in listed for note in case["notes"] if note.get("by")})
+    if not ids:
+        return listed
+    rows = await conn.execute(
+        text("SELECT id, name, role FROM people WHERE id = ANY(CAST(:ids AS uuid[]))"),
+        {"ids": ids},
+    )
+    people = {str(row.id): (row.name, row.role) for row in rows}
+    for case in listed:
+        case["notes"] = [
+            {**note, "who": people.get(note["by"], (None, None))[0],
+             "role": people.get(note["by"], (None, None))[1]} if note.get("by") else note
+            for note in case["notes"]
+        ]
+    return listed
 
 
 async def case_in_full(conn: AsyncConnection, tenant_id: UUID, case_id: UUID) -> dict:
@@ -447,6 +474,210 @@ def _application(row: Any, answers: dict[str, applications.Answer],
     }
 
 
+# --- reports after a visit (spec 010, section 3.12) --------------------------------
+
+REPORTS_SHOWN = 100
+
+_REPORTS = """
+    SELECT r.id, r.state, r.asked, r.asked_twice, r.booking, r.opened_at, r.closes_at,
+           r.ended_at, r.case_id,
+           s.id AS shift_id, s.status AS shift_status, s.starts_at, s.ends_at,
+           c.name AS client, COALESCE(c.prefs->>'area', c.pincode, '') AS area,
+           p.id AS caregiver_id, p.name AS caregiver, p.language,
+           (SELECT count(*) FROM shift_report_answers a
+            WHERE a.report_id = r.id AND a.answer <> 'not_answered') AS answered
+    FROM shift_reports r
+    JOIN shifts s ON s.id = r.shift_id
+    JOIN clients c ON c.id = s.client_id
+    JOIN people p ON p.id = r.caregiver_id
+"""
+
+
+def _report(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "state": row.state,
+        "asking": row.asked,
+        "answered": row.answered,
+        "opened_at": row.opened_at.isoformat(),
+        "closes_at": row.closes_at.isoformat(),
+        "ended_at": row.ended_at.isoformat() if row.ended_at else None,
+        "shift": {"id": str(row.shift_id), "client": row.client, "area": row.area,
+                  "starts_at": row.starts_at.isoformat(), "ends_at": row.ends_at.isoformat(),
+                  "status": row.shift_status, "booking": row.booking},
+        "caregiver": {"id": str(row.caregiver_id), "name": row.caregiver},
+        "case_id": str(row.case_id) if row.case_id else None,
+    }
+
+
+async def list_reports(conn: AsyncConnection) -> list[dict]:
+    """The latest reports, newest first."""
+    rows = await conn.execute(text(_REPORTS + "ORDER BY r.seq DESC LIMIT :n"),
+                              {"n": REPORTS_SHOWN})
+    return [_report(row) for row in rows]
+
+
+async def report_in_full(conn: AsyncConnection, tenant_id: UUID, report_id: UUID) -> dict:
+    """One report: each question as its caregiver was asked it, what was
+    answered or "not answered", how many times it was asked, their words where
+    they used their own, the case if there is one, and the report's steps."""
+    row = (await conn.execute(text(_REPORTS + "WHERE r.id = :r"), {"r": report_id})).first()
+    if row is None:
+        raise cases.NotFound("There is no such report.")
+    facts = await coordinator.facts_of(conn, tenant_id)
+    answers = {
+        a.question: a for a in await conn.execute(
+            text("SELECT question, answer, message_ids FROM shift_report_answers "
+                 "WHERE report_id = :r"), {"r": report_id})
+    }
+    said_ids = sorted({i for a in answers.values() for i in a.message_ids})
+    bodies = {
+        m.id: m.body for m in await conn.execute(
+            text("SELECT id, body FROM messages WHERE id = ANY(:ids)"), {"ids": said_ids})
+    } if said_ids else {}
+    trail = [
+        events.Event(e.id, e.type, e.subject_type, e.subject_id, e.reason, from_json(e.data),
+                     e.occurred_at)
+        for e in await conn.execute(
+            text("SELECT id, type, subject_type, subject_id, reason, data, occurred_at "
+                 "FROM events WHERE subject_type = 'report' AND subject_id = :r ORDER BY id"),
+            {"r": str(report_id)})
+    ]
+    asked = [e.data.get("question") for e in trail if e.type == "report.asked"]
+    questions = []
+    for key in reports.QUESTIONS:
+        answer = answers.get(key)
+        questions.append({
+            "key": key,
+            "question": coordinator.question(facts, key, row.language, row.client),
+            "answer": answer.answer if answer else None,
+            "asked": asked.count(key),
+            "said": [bodies[i] for i in answer.message_ids if i in bodies] if answer else [],
+        })
+    return {
+        **_report(row),
+        "questions": questions,
+        "case": await one_case(conn, tenant_id, row.case_id) if row.case_id else None,
+        "note": await _note(conn, row.shift_id, row.booking),
+        "trail": [events.as_dict(event) for event in trail],
+    }
+
+
+async def _note(conn: AsyncConnection, shift_id: UUID, booking: int) -> dict | None:
+    """The note to the family about one booking (spec 011, section 3.9): sent,
+    held or not sent, when, why in the timeline's own sentence, whether "told
+    us" was in it and whether a model worded it. None until it is decided or
+    held: a report still open has no note yet."""
+    row = (
+        await conn.execute(
+            text(
+                """
+                SELECT n.id, n.state, n.waiting_for, n.why, n.told_us, n.decided_at,
+                       n.family_id, p.name AS family, m.body, COALESCE(m.worded, false) AS worded
+                FROM visit_notes n
+                LEFT JOIN people p ON p.id = n.family_id
+                LEFT JOIN messages m ON m.id = n.message_id
+                WHERE n.shift_id = :s AND n.booking = :b
+                """
+            ),
+            {"s": shift_id, "b": booking},
+        )
+    ).first()
+    if row is None:
+        return None
+    why = {"held": care_notes.HELD.get(row.waiting_for),
+           "not_sent": care_notes.NOT_SENT.get(row.why, row.why)}.get(row.state)
+    return {
+        "id": str(row.id),
+        "state": row.state,
+        "waiting_for": row.waiting_for if row.state == "held" else None,
+        "why": why,
+        "told_us": row.told_us,
+        "worded": row.worded,
+        "at": row.decided_at.isoformat() if row.decided_at else None,
+        "family": {"id": str(row.family_id), "name": row.family} if row.family_id else None,
+        "said": row.body,
+    }
+
+
+# --- the weekly question (spec 011, section 3.9) ------------------------------------
+
+WEEKLY_SHOWN = 100
+
+_WEEKLY = """
+    SELECT w.id, w.week, w.state, w.why, w.asked_twice, w.due_at, w.asked_at, w.closes_at,
+           w.ended_at, w.answer_message_ids, w.case_id,
+           c.id AS client_id, c.name AS client,
+           p.id AS family_id, p.name AS family, p.language
+    FROM weekly_questions w
+    JOIN clients c ON c.id = w.client_id
+    LEFT JOIN people p ON p.id = w.family_id
+"""
+
+
+async def _weekly(conn: AsyncConnection, rows: list, facts: care_weekly.Facts) -> list[dict]:
+    ids = sorted({i for row in rows for i in (row.answer_message_ids or ())})
+    bodies = {
+        m.id: m.body for m in await conn.execute(
+            text("SELECT id, body FROM messages WHERE id = ANY(:ids)"), {"ids": ids})
+    } if ids else {}
+
+    def when(at: Any) -> str | None:
+        return at.isoformat() if at else None
+
+    return [{
+        "id": str(row.id),
+        "week": row.week,
+        "state": row.state,
+        # How it stands, in words a screen shows as they are.
+        "how": (care_weekly.NOT_ASKED.get(row.why, row.why) if row.state == "not_asked"
+                else care_weekly.HOW[row.state]),
+        "asked_twice": row.asked_twice,
+        "due_at": when(row.due_at),
+        "asked_at": when(row.asked_at),
+        "closes_at": when(row.closes_at),
+        "ended_at": when(row.ended_at) if row.state != "open" else None,
+        "client": {"id": str(row.client_id), "name": row.client},
+        "family": {"id": str(row.family_id), "name": row.family} if row.family_id else None,
+        # The question as this family was asked it; None for a week not asked.
+        "question": (care_weekly.question(facts, row.language, row.client)
+                     if row.asked_at and row.family_id else None),
+        "said": [bodies[i] for i in (row.answer_message_ids or ()) if i in bodies],
+        "case_id": str(row.case_id) if row.case_id else None,
+    } for row in rows]
+
+
+async def list_weekly(conn: AsyncConnection, tenant_id: UUID) -> list[dict]:
+    """The latest weekly questions, asked or not, newest first."""
+    facts = care_weekly.facts_from(await tenants.settings(conn, tenant_id))
+    rows = (await conn.execute(text(_WEEKLY + "ORDER BY w.seq DESC LIMIT :n"),
+                               {"n": WEEKLY_SHOWN})).all()
+    return await _weekly(conn, rows, facts)
+
+
+async def weekly_in_full(conn: AsyncConnection, tenant_id: UUID, question_id: UUID) -> dict:
+    """One week's question: the client, the family, when it was asked, how it
+    ended, what the family wrote, the case if there is one, and its steps."""
+    facts = care_weekly.facts_from(await tenants.settings(conn, tenant_id))
+    row = (await conn.execute(text(_WEEKLY + "WHERE w.id = :q"), {"q": question_id})).first()
+    if row is None:
+        raise cases.NotFound("There is no such weekly question.")
+    (shown,) = await _weekly(conn, [row], facts)
+    trail = [
+        events.Event(e.id, e.type, e.subject_type, e.subject_id, e.reason, from_json(e.data),
+                     e.occurred_at)
+        for e in await conn.execute(
+            text("SELECT id, type, subject_type, subject_id, reason, data, occurred_at "
+                 "FROM events WHERE subject_type = 'weekly' AND subject_id = :q ORDER BY id"),
+            {"q": str(question_id)})
+    ]
+    return {
+        **shown,
+        "case": await one_case(conn, tenant_id, row.case_id) if row.case_id else None,
+        "trail": [events.as_dict(event) for event in trail],
+    }
+
+
 async def actions_used(conn: AsyncConnection) -> int:
     return (
         await conn.execute(text("SELECT count(*) FROM events WHERE type = ANY(:types)"),
@@ -468,7 +699,8 @@ def _chat_state(held: bool) -> dict[str, bool]:
 
 def _case(row: Any) -> dict:
     notes = from_json(row.notes)
-    if row.kind == "condition":
+    if row.kind in ("condition", "care"):
+        # What raised it. A care case's later notes are in `notes`, each whole.
         words = notes[0]["messages"] if notes else []
     else:
         words = next((n["messages"] for n in reversed(notes) if n["messages"]), [])
@@ -490,6 +722,12 @@ def _case(row: Any) -> dict:
         },
         "words": words,
         "notes": notes,
+        # For a care case: when its client's family is sent the one line if
+        # the case is still open, and when they were told (spec 010, 3.9).
+        "family_line": None if row.kind != "care" else {
+            "due_at": row.family_line_due_at.isoformat() if row.family_line_due_at else None,
+            "told_at": row.family_told_at.isoformat() if row.family_told_at else None,
+        },
         "chat": None if row.person_id is None else {
             "person_id": str(row.person_id), "name": row.person, **_chat_state(row.held),
         },

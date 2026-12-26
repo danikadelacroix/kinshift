@@ -66,9 +66,12 @@ async def test_check_66_a_clients_family_with_nothing_open_is_still_handed_to_th
 ) -> None:
     await agency.says(agency.family, HELLO)
 
-    assert await agency.sent_to(agency.family) == [render("coordinator_will_reply", "hinglish")]
+    # Spec 010, section 3.10: a client's family is the care coordinator's
+    # now. A greeting is still handed to the owner, and the one sentence also
+    # says what can be asked here.
+    assert await agency.sent_to(agency.family) == [render("care_family_other", "hinglish")]
     [case] = await agency.cases(kind="chat")
-    assert case.reason == "A message arrived from someone with nothing open"
+    assert case.reason == "A client's family wrote something the coordinator does not answer"
     assert await enquiries_of(agency, agency.family) == [], "a client's family is not an enquirer"
 
 

@@ -65,6 +65,28 @@ const TITLES: Record<string, string> = {
   "owner.shortlisted": "Owner shortlisted the applicant",
   "owner.closed_application": "Owner closed the application",
   "owner.asked_to_check": "Owner asked for the answers to be checked again",
+  "report.opened": "Visit report opened",
+  "report.asked": "Report question asked",
+  "report.answered": "Report answer saved",
+  "report.problem": "Report passed to the owner",
+  "report.finished": "Visit report finished",
+  "care.answered_family": "Family answered from the roster",
+  "care.family_told": "Family told the coordinator will call",
+  "care.family_not_told": "Family not told",
+  "care.line_moved": "Family’s line held until morning",
+  "care.note_sent": "Family sent the note about the visit",
+  "care.note_held": "Note held while a care case is open",
+  "care.note_moved": "Note held until morning",
+  "care.note_not_sent": "Note not sent",
+  "care.weekly_asked": "Family asked the weekly question",
+  "care.weekly_not_asked": "Weekly question not asked",
+  "care.weekly_answered": "Weekly answer saved",
+  "care.weekly_closed": "Weekly question closed, not answered",
+  "care.acknowledged": "Family’s thank-you kept",
+  "owner.spoke_to_family": "Owner has spoken to the family",
+  "owner.nothing_wrong": "Owner found nothing wrong",
+  "demo.care_problem": "A visit was added for the demo",
+  "demo.weekly_question": "A family was asked the weekly question for the demo",
   "demo.family_writes": "A simulated family is writing in",
   "sim.owner_refused": "A simulated owner’s action was refused",
   "job.failed": "A background step failed",
@@ -132,8 +154,9 @@ const clock = new Intl.DateTimeFormat("en-IN", {
 });
 const day = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "short" });
 
-/** A time on the agency's clock, which is India's: "8:00 pm". */
-export const timeOf = (iso: string) => clock.format(new Date(iso));
+/** A time on the agency's clock, which is India's: "8:00 pm".
+ *  Lowercased here because newer language data (CLDR 49) writes "PM" for en-IN. */
+export const timeOf = (iso: string) => clock.format(new Date(iso)).toLowerCase();
 export const dayOf = (iso: string) => day.format(new Date(iso));
 
 const dayAndMonth = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short" });

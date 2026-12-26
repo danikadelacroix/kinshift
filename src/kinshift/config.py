@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     # (spec 009). Empty means keyword matching marks, whatever else is set: a
     # model marks only once its published numbers say it may (section 3.8).
     llm_marker_model: str = ""
+    # The model that reads a caregiver's report answers and what a client's
+    # family writes (spec 011). Empty means the word lists read them, whatever
+    # else is set: a model reads only once its published numbers say it may
+    # (`care_scoring.may_read`).
+    llm_care_model: str = ""
     # A reply waits this many real seconds for its draft, then the fixed
     # sentence goes (spec 006, rule 30).
     llm_writer_timeout_seconds: float = 8.0

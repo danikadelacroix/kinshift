@@ -110,7 +110,9 @@ async def test_check_152_everyone_else_is_answered_exactly_as_before(agency: Age
 
     assert await agency.sent_to(agency.meena) == [render("clarify", "hinglish")]
     assert await agency.sent_to(agency.spare[0]) == [WAITING]
-    assert await agency.sent_to(agency.family) == [WAITING]
+    # Spec 010, section 3.10: a client's family is the care coordinator's,
+    # and a greeting gets the sentence that also says what can be asked.
+    assert await agency.sent_to(agency.family) == [render("care_family_other", "hinglish")]
     assert await agency.sent_to(family) == [desk_says("desk_hello", "desk_ask_hours")]
     assert (await agency.one("SELECT count(*) AS n FROM applications")).n == 0
     assert await agency.events("application.opened") == []

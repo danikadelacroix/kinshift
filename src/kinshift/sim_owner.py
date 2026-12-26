@@ -32,6 +32,13 @@ SAYS = "Namaste, coordinator bol rahi hoon. Ek minute baat kar sakte hain?"
 async def on_case_opened(conn: AsyncConnection, tenant_id: UUID, case_id: UUID, kind: str,
                          shift_id: UUID | None, person_id: UUID | None) -> None:
     """Decide, once, what this owner will do about a new case, and when."""
+    if kind == "care":
+        # A care case has an owner of its own in the coordinator's run
+        # (spec 010, section 3.11); this one never touches it.
+        from kinshift import sim_reports
+
+        await sim_reports.on_care_case(conn, tenant_id, case_id, shift_id)
+        return
     settings = await tenants.settings(conn, tenant_id)
     if not settings.get("sim_owner"):
         return

@@ -40,6 +40,14 @@ describe("check 60: the words for each kind of case", () => {
     expect(whoOf(found)).toBe("Sunita G.");
   });
 
+  test("a care case is named for who wrote and whose visit", () => {
+    const found = aCase("care");
+    expect(kindOf(found).label).toBe("Said about a visit");
+    expect(headlineOf(found)).toBe("Sunita G. wrote about Mr. Rao’s visit");
+    const offered = actionsOf(aCase("care", { actions: ["spoke-to-family", "nothing-wrong"] }));
+    expect(offered.map((a) => a.label)).toEqual(["I have spoken to the family", "Nothing was wrong"]);
+  });
+
   test("a kind this page has never heard of still gets a plain name", () => {
     const found = aCase("invoice_dispute");
     expect(kindOf(found).label).toBe("Needs you");
@@ -89,7 +97,7 @@ describe("a sentence that ends in a name", () => {
 
 describe("check 60: exactly the actions the API lists", () => {
   test("the rule in owner.py really was read", () => {
-    expect(actionsTheApiCanList()).toHaveLength(8);
+    expect(actionsTheApiCanList()).toHaveLength(10);
   });
 
   test.each(actionsTheApiCanList())("%s has words", (action) => {

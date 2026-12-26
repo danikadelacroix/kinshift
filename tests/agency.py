@@ -79,6 +79,9 @@ class Agency:
     # Stands in for a model that marks an applicant's answers against the
     # checklist (spec 009); None: keyword matching, as with no key.
     marker: Any = None
+    # Stands in for a model that reads report answers and a client's family's
+    # messages beside the word lists (spec 011); None: the lists read alone.
+    care: Any = None
     # Stands in for the model that words the front desk's replies; None: fixed sentences.
     writer: Any = None
     writer_timeout: float = 8.0
@@ -87,7 +90,8 @@ class Agency:
     def worker(self) -> Worker:
         plain, staged, on_failure = handlers.build(
             self.reader, self.desk, self.writer, budget=self.budget,
-            writer_timeout=self.writer_timeout, recruit=self.recruit, marker=self.marker)
+            writer_timeout=self.writer_timeout, recruit=self.recruit, marker=self.marker,
+            care=self.care)
         return Worker(self.db, plain, staged=staged, on_failure=on_failure,
                       only_tenant=self.tenant)
 
