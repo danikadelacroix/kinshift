@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Puts the newest image on the machine. CI publishes the image to
-# ghcr.io/danikadelacroix/kinshift after the tests pass on main; this pulls it
+# ghcr.io/anushkarajput-dev/kinshift after the tests pass on main; this pulls it
 # and restarts. The container runs the migrations before the app starts.
 set -euo pipefail
 cd "$(dirname "$0")/.."

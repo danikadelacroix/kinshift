@@ -7,7 +7,7 @@ Kinshift runs on Azure, paid for by the owner's Azure for Students credit
 |---|---|---|
 | Machine | One small Linux machine (B2ats v2, 1 GB) in India South Central. It runs two containers: the app, and Caddy in front of it for HTTPS | Free hours for 12 months; its public address and disk come out of the credit |
 | Database | Azure Database for PostgreSQL (B1ms, 32 GB), reachable only from the machine's address, TLS only | Free hours for 12 months |
-| Image | Built by CI after the checks pass on `main`, published to `ghcr.io/danikadelacroix/kinshift` | Free |
+| Image | Built by CI after the checks pass on `main`, published to `ghcr.io/anushkarajput-dev/kinshift` | Free |
 
 The subscription allows only a few regions; India South Central is the one in
 India.
