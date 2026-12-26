@@ -4,7 +4,7 @@
 # KINSHIFT_HOST. It is written once by scripts/azure-create.sh and never leaves.
 services:
   app:
-    image: ghcr.io/danikadelacroix/kinshift:latest
+    image: ghcr.io/anushkarajput-dev/kinshift:latest
     restart: unless-stopped
     env_file: .env
     environment:
